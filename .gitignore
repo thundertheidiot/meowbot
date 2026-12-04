@@ -1,0 +1,9 @@
+/target
+
+dev/data/
+.direnv/
+
+# local config and build outputs
+/meowbot.toml
+/state/
+/result

@@ -1,0 +1,731 @@
+//! Command declarations and parsing.
+//!
+//! A [`CommandSpec`] is the single source of truth for a command: the bot
+//! publishes it as an MSC4391 `command_description` state event (so clients
+//! can autocomplete it) and uses the same spec to parse what users send,
+//! whether that is the structured `org.matrix.msc4391.command` block or a
+//! plain `!command args` line.
+
+use std::collections::BTreeMap;
+
+use base64::Engine;
+use matrix_sdk::ruma::events::macros::EventContent;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+/// Content of an MSC4391 `command_description` state event, keyed by
+/// [`state_key`]. An empty object marks a withdrawn command.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, EventContent)]
+#[ruma_event(type = "org.matrix.msc4391.command_description", kind = State, state_key_type = String)]
+pub struct CommandDescriptionEventContent {
+    #[serde(default, flatten)]
+    pub fields: Map<String, Value>,
+}
+/// Unstable content block carrying a structured invocation (MSC4391).
+pub const INVOCATION_FIELD: &str = "org.matrix.msc4391.command";
+
+/// The value types MSC4391 defines for parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamType {
+    String,
+    Integer,
+    Boolean,
+    UserId,
+    ServerName,
+    RoomAlias,
+    RoomId,
+    EventId,
+}
+
+impl ParamType {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::String => "string",
+            Self::Integer => "integer",
+            Self::Boolean => "boolean",
+            Self::UserId => "user_id",
+            Self::ServerName => "server_name",
+            Self::RoomAlias => "room_alias",
+            Self::RoomId => "room_id",
+            Self::EventId => "event_id",
+        }
+    }
+}
+
+/// The shape of a parameter's value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Schema {
+    Primitive(ParamType),
+    /// One of a fixed set of string choices (a union of string literals).
+    Choice(Vec<String>),
+    /// Several values of a primitive type.
+    Array(ParamType),
+}
+
+impl Schema {
+    fn to_json(&self) -> Value {
+        match self {
+            Self::Primitive(t) => json!({ "schema_type": "primitive", "type": t.as_str() }),
+            Self::Choice(choices) => json!({
+                "schema_type": "union",
+                "variants": choices.iter().map(|c| json!({
+                    "schema_type": "literal", "literal_type": "string", "value": c,
+                })).collect::<Vec<_>>(),
+            }),
+            Self::Array(t) => json!({
+                "schema_type": "array",
+                "items": { "schema_type": "primitive", "type": t.as_str() },
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Param {
+    pub key: String,
+    pub schema: Schema,
+    pub description: String,
+    pub optional: bool,
+    /// Value used when an optional parameter is not given.
+    pub default: Option<Value>,
+}
+
+impl Param {
+    pub fn new(key: &str, schema: Schema, description: &str) -> Self {
+        Self {
+            key: key.to_owned(),
+            schema,
+            description: description.to_owned(),
+            optional: false,
+            default: None,
+        }
+    }
+    pub fn string(key: &str, description: &str) -> Self {
+        Self::new(key, Schema::Primitive(ParamType::String), description)
+    }
+    pub fn integer(key: &str, description: &str) -> Self {
+        Self::new(key, Schema::Primitive(ParamType::Integer), description)
+    }
+    pub fn boolean(key: &str, description: &str) -> Self {
+        Self::new(key, Schema::Primitive(ParamType::Boolean), description).optional()
+    }
+    pub fn user(key: &str, description: &str) -> Self {
+        Self::new(key, Schema::Primitive(ParamType::UserId), description)
+    }
+    pub fn choice(key: &str, choices: &[&str], description: &str) -> Self {
+        Self::new(
+            key,
+            Schema::Choice(choices.iter().map(|c| (*c).to_owned()).collect()),
+            description,
+        )
+    }
+    pub fn optional(mut self) -> Self {
+        self.optional = true;
+        self
+    }
+    pub fn default(mut self, value: impl Into<Value>) -> Self {
+        self.optional = true;
+        self.default = Some(value.into());
+        self
+    }
+}
+
+/// Everything about one command, declared by a plugin.
+#[derive(Debug, Clone)]
+pub struct CommandSpec {
+    /// Space separated words, e.g. `"yt"` or `"rooms add"`.
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub description: String,
+    pub params: Vec<Param>,
+    /// Key of a string parameter that swallows the rest of the line verbatim.
+    pub tail: Option<String>,
+    /// Only users listed as admins may run it.
+    pub admin_only: bool,
+}
+
+impl CommandSpec {
+    pub fn new(name: &str, description: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            aliases: Vec::new(),
+            description: description.to_owned(),
+            params: Vec::new(),
+            tail: None,
+            admin_only: false,
+        }
+    }
+    pub fn alias(mut self, alias: &str) -> Self {
+        self.aliases.push(alias.to_owned());
+        self
+    }
+    pub fn param(mut self, param: Param) -> Self {
+        self.params.push(param);
+        self
+    }
+    /// Add a string parameter that takes the remainder of the line.
+    pub fn tail(mut self, param: Param) -> Self {
+        self.tail = Some(param.key.clone());
+        self.params.push(param);
+        self
+    }
+    pub fn admin_only(mut self) -> Self {
+        self.admin_only = true;
+        self
+    }
+
+    /// `!name <required> [optional]`
+    pub fn usage(&self, prefix: &str) -> String {
+        let mut out = format!("{prefix}{}", self.name);
+        for p in &self.params {
+            let label = match (&p.schema, p.optional) {
+                (Schema::Primitive(ParamType::Boolean), true) => format!("[--{}]", p.key),
+                (Schema::Array(_), false) => format!("<{}...>", p.key),
+                (Schema::Array(_), true) => format!("[{}...]", p.key),
+                (Schema::Choice(c), false) => format!("<{}>", c.join("|")),
+                (Schema::Choice(c), true) => format!("[{}]", c.join("|")),
+                (_, false) => format!("<{}>", p.key),
+                (_, true) => format!("[{}]", p.key),
+            };
+            out.push(' ');
+            out.push_str(&label);
+        }
+        out
+    }
+
+    /// The `content` of this command's MSC4391 description state event.
+    pub fn description_content(&self) -> CommandDescriptionEventContent {
+        let text = |body: &str| json!({ "m.text": [{ "body": body }] });
+        let params: Vec<Value> = self
+            .params
+            .iter()
+            .map(|p| {
+                let mut v = json!({
+                    "key": p.key,
+                    "schema": p.schema.to_json(),
+                    "description": text(&p.description),
+                });
+                if p.optional {
+                    v["optional"] = json!(true);
+                }
+                if let Some(d) = &p.default {
+                    v["fi.mau.default_value"] = d.clone();
+                }
+                v
+            })
+            .collect();
+        let mut content = json!({
+            "command": self.name,
+            "description": text(&self.description),
+            "parameters": params,
+        });
+        if !self.aliases.is_empty() {
+            content["aliases"] = json!(self.aliases);
+        }
+        if let Some(tail) = &self.tail {
+            content["fi.mau.tail_parameter"] = json!(tail);
+        }
+        let Value::Object(fields) = content else {
+            unreachable!("built from an object literal")
+        };
+        CommandDescriptionEventContent { fields }
+    }
+}
+
+/// MSC4391 state key: padded base64 of `sha256(command + mxid)`.
+pub fn state_key(command: &str, mxid: &str) -> String {
+    let digest = Sha256::digest(format!("{command}{mxid}").as_bytes());
+    base64::engine::general_purpose::STANDARD.encode(digest)
+}
+
+/// Parsed, validated arguments keyed by parameter key.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Args(pub BTreeMap<String, Value>);
+
+impl Args {
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.0.get(key)
+    }
+    pub fn str(&self, key: &str) -> Option<&str> {
+        self.get(key).and_then(Value::as_str)
+    }
+    pub fn int(&self, key: &str) -> Option<i64> {
+        self.get(key).and_then(Value::as_i64)
+    }
+    pub fn bool(&self, key: &str) -> bool {
+        self.get(key).and_then(Value::as_bool).unwrap_or(false)
+    }
+    pub fn list(&self, key: &str) -> Vec<&Value> {
+        match self.get(key) {
+            Some(Value::Array(items)) => items.iter().collect(),
+            Some(v) => vec![v],
+            None => Vec::new(),
+        }
+    }
+}
+
+/// Where an invocation came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// The client sent an `org.matrix.msc4391.command` block.
+    Structured,
+    /// Parsed from the message body.
+    Text,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Invocation {
+    /// Canonical command name (never an alias).
+    pub command: String,
+    pub args: Args,
+    pub source: Source,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParseError {
+    /// The message is not addressed to the bot at all.
+    NotACommand,
+    /// Looks like a command but no such command exists.
+    Unknown(String),
+    /// The command exists but the arguments are wrong.
+    BadArgs { command: String, reason: String },
+}
+
+/// Split a line into words, honouring "double quotes" (JSON style escapes)
+/// and 'single quotes'. Returns each word with its byte offset in `line`.
+fn words(line: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut chars = line.char_indices().peekable();
+    while let Some(&(start, c)) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut word = String::new();
+        while let Some(&(_, c)) = chars.peek() {
+            if c.is_whitespace() {
+                break;
+            }
+            chars.next();
+            if c == '"' || c == '\'' {
+                let quote = c;
+                while let Some((_, c)) = chars.next() {
+                    if c == quote {
+                        break;
+                    }
+                    if c == '\\' && quote == '"' {
+                        if let Some((_, escaped)) = chars.next() {
+                            word.push(match escaped {
+                                'n' => '\n',
+                                't' => '\t',
+                                other => other,
+                            });
+                        }
+                        continue;
+                    }
+                    word.push(c);
+                }
+            } else {
+                word.push(c);
+            }
+        }
+        out.push((start, word));
+    }
+    out
+}
+
+fn parse_bool(s: &str) -> Option<bool> {
+    match s.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "y" | "on" | "1" => Some(true),
+        "false" | "no" | "n" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Coerce a text word into a JSON value of the given type.
+fn coerce_text(t: ParamType, word: &str) -> Option<Value> {
+    let word = word.trim();
+    Some(match t {
+        ParamType::String => json!(word),
+        ParamType::Integer => json!(word.parse::<i64>().ok()?),
+        ParamType::Boolean => json!(parse_bool(word)?),
+        ParamType::UserId => {
+            (word.starts_with('@') && word.contains(':')).then_some(())?;
+            json!(word)
+        }
+        ParamType::RoomAlias => {
+            (word.starts_with('#') && word.contains(':')).then_some(())?;
+            json!(word)
+        }
+        ParamType::ServerName => {
+            (!word.is_empty() && !word.contains(char::is_whitespace)).then_some(())?;
+            json!(word)
+        }
+        ParamType::RoomId => {
+            word.starts_with('!').then_some(())?;
+            json!({ "type": "room_id", "id": word })
+        }
+        ParamType::EventId => {
+            word.starts_with('$').then_some(())?;
+            json!({ "type": "event_id", "event_id": word })
+        }
+    })
+}
+
+/// Validate a value that arrived in a structured invocation.
+fn coerce_json(t: ParamType, value: &Value) -> Option<Value> {
+    match (t, value) {
+        (ParamType::Integer, Value::Number(n)) if n.is_i64() => Some(value.clone()),
+        (ParamType::Boolean, Value::Bool(_)) => Some(value.clone()),
+        (ParamType::RoomId | ParamType::EventId, Value::Object(_)) => Some(value.clone()),
+        (_, Value::String(s)) => coerce_text(t, s),
+        _ => None,
+    }
+}
+
+fn check_choice(choices: &[String], value: &str) -> Option<Value> {
+    choices
+        .iter()
+        .find(|c| c.eq_ignore_ascii_case(value.trim()))
+        .map(|c| json!(c))
+}
+
+fn bad(spec: &CommandSpec, reason: impl Into<String>) -> ParseError {
+    ParseError::BadArgs {
+        command: spec.name.clone(),
+        reason: reason.into(),
+    }
+}
+
+/// Fill in defaults and check that every required parameter is present.
+fn finish(spec: &CommandSpec, mut args: BTreeMap<String, Value>) -> Result<Args, ParseError> {
+    for p in &spec.params {
+        if args.contains_key(&p.key) {
+            continue;
+        }
+        if let Some(d) = &p.default {
+            args.insert(p.key.clone(), d.clone());
+        } else if !p.optional {
+            return Err(bad(spec, format!("missing `{}`", p.key)));
+        }
+    }
+    Ok(Args(args))
+}
+
+/// The command registry used for parsing.
+#[derive(Debug, Clone, Default)]
+pub struct Commands {
+    specs: Vec<CommandSpec>,
+}
+
+impl Commands {
+    pub fn new(specs: Vec<CommandSpec>) -> Self {
+        Self { specs }
+    }
+
+    pub fn specs(&self) -> &[CommandSpec] {
+        &self.specs
+    }
+
+    pub fn get(&self, name: &str) -> Option<&CommandSpec> {
+        self.specs
+            .iter()
+            .find(|s| s.name == name || s.aliases.iter().any(|a| a == name))
+    }
+
+    /// Parse a structured MSC4391 invocation block.
+    pub fn parse_structured(&self, block: &Value) -> Result<Invocation, ParseError> {
+        let name = block
+            .get("command")
+            .and_then(Value::as_str)
+            .ok_or(ParseError::NotACommand)?;
+        let spec = self
+            .get(name.trim())
+            .ok_or_else(|| ParseError::Unknown(name.to_owned()))?;
+        let empty = Map::new();
+        let given = block
+            .get("arguments")
+            .and_then(Value::as_object)
+            .unwrap_or(&empty);
+        let mut args = BTreeMap::new();
+        for p in &spec.params {
+            let Some(value) = given.get(&p.key) else {
+                continue;
+            };
+            let coerced = match &p.schema {
+                Schema::Primitive(t) => coerce_json(*t, value),
+                Schema::Choice(c) => value.as_str().and_then(|s| check_choice(c, s)),
+                Schema::Array(t) => match value {
+                    Value::Array(items) => items
+                        .iter()
+                        .map(|i| coerce_json(*t, i))
+                        .collect::<Option<Vec<_>>>()
+                        .map(Value::Array),
+                    single => coerce_json(*t, single).map(|v| json!([v])),
+                },
+            };
+            let v = coerced.ok_or_else(|| bad(spec, format!("invalid value for `{}`", p.key)))?;
+            args.insert(p.key.clone(), v);
+        }
+        Ok(Invocation {
+            command: spec.name.clone(),
+            args: finish(spec, args)?,
+            source: Source::Structured,
+        })
+    }
+
+    /// Parse `<prefix>command args...`. `prefixes` are tried in order.
+    pub fn parse_text(&self, body: &str, prefixes: &[String]) -> Result<Invocation, ParseError> {
+        let body = body.trim_start();
+        let rest = prefixes
+            .iter()
+            .filter(|p| !p.is_empty())
+            .find_map(|p| body.strip_prefix(p.as_str()))
+            .ok_or(ParseError::NotACommand)?;
+        // Only the first line names the command; the tail may span lines.
+        let toks = words(rest);
+        if toks.is_empty() {
+            return Err(ParseError::NotACommand);
+        }
+
+        // Longest match over command names and aliases (multi word commands).
+        let mut best: Option<(&CommandSpec, usize)> = None;
+        for spec in &self.specs {
+            for name in std::iter::once(&spec.name).chain(spec.aliases.iter()) {
+                let n: Vec<&str> = name.split_whitespace().collect();
+                let matches = n.len() <= toks.len()
+                    && n.iter()
+                        .zip(&toks)
+                        .all(|(a, (_, b))| a.eq_ignore_ascii_case(b));
+                if matches && best.is_none_or(|(_, len)| n.len() > len) {
+                    best = Some((spec, n.len()));
+                }
+            }
+        }
+        let Some((spec, used)) = best else {
+            return Err(ParseError::Unknown(toks[0].1.clone()));
+        };
+
+        let mut args = BTreeMap::new();
+        let mut positional: Vec<(usize, String)> = Vec::new();
+        for (offset, word) in toks.into_iter().skip(used) {
+            // --flag, --flag=value, --no-flag for named/optional params
+            if let Some(name) = word.strip_prefix("--") {
+                let (name, value) = match name.split_once('=') {
+                    Some((n, v)) => (n, Some(v)),
+                    None => (name, None),
+                };
+                let key = name.replace('-', "_");
+                let (key, negated) = match spec.params.iter().any(|p| p.key == key) {
+                    true => (key, false),
+                    false => match key.strip_prefix("no_") {
+                        Some(k) => (k.to_owned(), true),
+                        None => (key, false),
+                    },
+                };
+                if let Some(p) = spec.params.iter().find(|p| p.key == key) {
+                    let v = match (&p.schema, value) {
+                        (Schema::Primitive(ParamType::Boolean), None) => Some(json!(!negated)),
+                        (Schema::Primitive(t), Some(v)) => coerce_text(*t, v),
+                        (Schema::Choice(c), Some(v)) => check_choice(c, v),
+                        (Schema::Array(t), Some(v)) => {
+                            let item = coerce_text(*t, v)
+                                .ok_or_else(|| bad(spec, format!("invalid value for `{key}`")))?;
+                            let entry = args.entry(key.clone()).or_insert_with(|| json!([]));
+                            entry.as_array_mut().expect("array").push(item);
+                            continue;
+                        }
+                        _ => None,
+                    };
+                    let v = v.ok_or_else(|| bad(spec, format!("invalid value for `{key}`")))?;
+                    args.insert(key, v);
+                    continue;
+                }
+            }
+            positional.push((offset, word));
+        }
+
+        // Hand positional words out to parameters not already set, in order.
+        let pending: Vec<&Param> = spec
+            .params
+            .iter()
+            .filter(|p| !args.contains_key(&p.key))
+            .filter(|p| !matches!(p.schema, Schema::Primitive(ParamType::Boolean)) || !p.optional)
+            .collect();
+        let mut words_iter = positional.into_iter().peekable();
+        for (i, p) in pending.iter().enumerate() {
+            if words_iter.peek().is_none() {
+                break;
+            }
+            if spec.tail.as_deref() == Some(p.key.as_str()) {
+                let (offset, _) = words_iter.next().expect("peeked");
+                args.insert(p.key.clone(), json!(rest[offset..].trim()));
+                words_iter = Vec::new().into_iter().peekable();
+                break;
+            }
+            match &p.schema {
+                Schema::Array(t) => {
+                    // leave one word for each later required parameter
+                    let later = pending[i + 1..].iter().filter(|q| !q.optional).count();
+                    let mut all: Vec<_> = words_iter.collect();
+                    let take = all.len().saturating_sub(later);
+                    let leftover = all.split_off(take);
+                    let mut items = Vec::new();
+                    for (_, w) in &all {
+                        items.push(
+                            coerce_text(*t, w).ok_or_else(|| {
+                                bad(spec, format!("invalid value for `{}`", p.key))
+                            })?,
+                        );
+                    }
+                    args.insert(p.key.clone(), Value::Array(items));
+                    words_iter = leftover.into_iter().peekable();
+                }
+                Schema::Primitive(t) => {
+                    let (_, w) = words_iter.next().expect("peeked");
+                    let v = coerce_text(*t, &w)
+                        .ok_or_else(|| bad(spec, format!("`{w}` is not a valid {}", t.as_str())))?;
+                    args.insert(p.key.clone(), v);
+                }
+                Schema::Choice(c) => {
+                    let (_, w) = words_iter.next().expect("peeked");
+                    let v = check_choice(c, &w).ok_or_else(|| {
+                        bad(spec, format!("`{}` must be one of {}", p.key, c.join(", ")))
+                    })?;
+                    args.insert(p.key.clone(), v);
+                }
+            }
+        }
+        if let Some((_, extra)) = words_iter.next() {
+            return Err(bad(spec, format!("unexpected argument `{extra}`")));
+        }
+
+        Ok(Invocation {
+            command: spec.name.clone(),
+            args: finish(spec, args)?,
+            source: Source::Text,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registry() -> Commands {
+        Commands::new(vec![
+            CommandSpec::new("yt", "Download a video")
+                .alias("youtube")
+                .param(Param::string("url", "Video URL"))
+                .param(Param::choice("format", &["mp3", "opus"], "Audio format").default("mp3"))
+                .param(Param::boolean("video", "Keep video")),
+            CommandSpec::new("say", "Repeat text").tail(Param::string("text", "What to say")),
+            CommandSpec::new("rooms add", "Add a room")
+                .param(Param::new(
+                    "rooms",
+                    Schema::Array(ParamType::RoomId),
+                    "Rooms",
+                ))
+                .param(Param::integer("limit", "Limit")),
+            CommandSpec::new("rooms", "List rooms"),
+        ])
+    }
+
+    fn p() -> Vec<String> {
+        vec!["!".into(), "/".into()]
+    }
+
+    #[test]
+    fn state_key_matches_spec_shape() {
+        let k = state_key("ban", "@draupnir:draupnir.space");
+        assert_eq!(k.len(), 44);
+        assert!(k.ends_with('='));
+    }
+
+    #[test]
+    fn text_with_defaults_and_flags() {
+        let c = registry();
+        let inv = c
+            .parse_text("!yt https://youtu.be/x --video", &p())
+            .unwrap();
+        assert_eq!(inv.command, "yt");
+        assert_eq!(inv.args.str("url"), Some("https://youtu.be/x"));
+        assert_eq!(inv.args.str("format"), Some("mp3"));
+        assert!(inv.args.bool("video"));
+
+        let inv = c
+            .parse_text("/youtube https://youtu.be/x OPUS", &p())
+            .unwrap();
+        assert_eq!(inv.args.str("format"), Some("opus"));
+        assert!(!inv.args.bool("video"));
+    }
+
+    #[test]
+    fn tail_keeps_rest_of_line() {
+        let c = registry();
+        let inv = c.parse_text("!say hello   there\nfriend", &p()).unwrap();
+        assert_eq!(inv.args.str("text"), Some("hello   there\nfriend"));
+    }
+
+    #[test]
+    fn multi_word_and_arrays() {
+        let c = registry();
+        let inv = c.parse_text("!rooms add !a:x !b:x 5", &p()).unwrap();
+        assert_eq!(inv.command, "rooms add");
+        assert_eq!(inv.args.list("rooms").len(), 2);
+        assert_eq!(inv.args.int("limit"), Some(5));
+        assert_eq!(c.parse_text("!rooms", &p()).unwrap().command, "rooms");
+    }
+
+    #[test]
+    fn errors() {
+        let c = registry();
+        assert_eq!(c.parse_text("hello", &p()), Err(ParseError::NotACommand));
+        assert!(matches!(
+            c.parse_text("!nope", &p()),
+            Err(ParseError::Unknown(_))
+        ));
+        assert!(matches!(
+            c.parse_text("!yt", &p()),
+            Err(ParseError::BadArgs { .. })
+        ));
+        assert!(matches!(
+            c.parse_text("!yt u flac", &p()),
+            Err(ParseError::BadArgs { .. })
+        ));
+        assert!(matches!(
+            c.parse_text("!yt u mp3 extra", &p()),
+            Err(ParseError::BadArgs { .. })
+        ));
+    }
+
+    #[test]
+    fn structured() {
+        let c = registry();
+        let inv = c
+            .parse_structured(
+                &json!({"command": "yt", "arguments": {"url": "https://x", "video": true}}),
+            )
+            .unwrap();
+        assert_eq!(inv.source, Source::Structured);
+        assert_eq!(inv.args.str("format"), Some("mp3"));
+        assert!(inv.args.bool("video"));
+        assert!(
+            c.parse_structured(&json!({"command": "yt", "arguments": {}}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn description_shape() {
+        let c = registry();
+        let d = c.get("say").unwrap().description_content().fields;
+        assert_eq!(d["command"], "say");
+        assert_eq!(d["fi.mau.tail_parameter"], "text");
+        assert_eq!(d["parameters"][0]["schema"]["type"], "string");
+        let d = c.get("yt").unwrap().description_content().fields;
+        assert_eq!(d["parameters"][1]["schema"]["schema_type"], "union");
+        assert_eq!(d["parameters"][1]["optional"], true);
+    }
+}

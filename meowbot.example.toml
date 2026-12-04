@@ -1,0 +1,46 @@
+[matrix]
+homeserver = "https://meowcloud.net"
+user = "meowbot"
+# first start needs either an access token or a password; afterwards the
+# saved session is reused and neither is read again.
+# OIDC-only servers (continuwuity with [global.oauth.oidc]): in the admin room
+#   !admin users create meowbot
+#   !admin users issue-token meowbot <password from the line above>
+# and put the token here (or in a file / $MEOWBOT_ACCESS_TOKEN)
+access_token_file = "/run/secrets/meowbot_token"
+# password_file = "/run/secrets/meowbot_password"
+device_name = "meowbot"
+# session, encrypted store, store passphrase and recovery key live here
+# (defaults to $STATE_DIRECTORY under systemd, else ./data)
+data_dir = "/var/lib/meowbot"
+
+[bot]
+# text prefixes; MSC4391 clients send structured commands regardless
+prefixes = ["!", "/"]
+# empty = anyone may use the bot; ":server" entries allow a whole server
+allowed_users = [":meowcloud.net"]
+admins = ["@thunder:meowcloud.net"]
+autojoin = true
+advertise_commands = true
+disabled_plugins = []
+
+# local services plugins can use, by name
+# [services.example]
+# url = "https://example.nya.meowcloud.net"
+# headers = { "X-Api-Key" = "..." }
+# header_files = { "Authorization" = "/run/secrets/example_auth" }
+# basic_auth_user = "bot"
+# basic_auth_password_file = "/run/secrets/example_password"
+# timeout_secs = 30
+
+# per plugin settings live in [plugins.<name>]; `enabled = false` turns one off
+
+# MeTube (yt-dlp web UI) for the `!yt` command, see src/plugins/metube.rs
+[services.metube]
+url = "https://metube.nya.meowcloud.net"
+timeout_secs = 30
+
+[plugins.metube]
+audio_format = "mp3"        # auto|m4a|mp3|opus|wav|flac, used when `!yt` has no format
+notify_on_finish = true     # reply in the thread when the download finishes
+finish_timeout_mins = 60    # stop watching after this long

@@ -1,0 +1,10 @@
+# Local test homeserver config for meowbot (continuwuity). Run via dev/run-server.sh.
+[global]
+server_name = "localhost"
+address = ["127.0.0.1"]
+port = 6167
+# Relative to the repo root (run-server.sh cds there).
+database_path = "dev/data/continuwuity"
+allow_federation = false
+allow_registration = true
+registration_token = "meowtest"
