@@ -143,3 +143,7 @@ and `start` (spawn background tasks with the `Bot` handle). `Ctx` has
 
 Set `enabled = false` in a plugin's table, or list it in
 `bot.disabled_plugins`, to turn it off.
+
+## License
+
+AGPL-3.0-or-later, see [LICENSE](LICENSE).
