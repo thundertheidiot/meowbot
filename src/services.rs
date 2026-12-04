@@ -84,11 +84,11 @@ pub struct Services(Arc<BTreeMap<String, Service>>);
 
 impl Services {
     pub fn from_config(cfg: &BTreeMap<String, ServiceConfig>) -> Result<Self> {
-        let mut out = BTreeMap::new();
-        for (name, c) in cfg {
-            out.insert(name.clone(), Service::build(name, c)?);
-        }
-        Ok(Self(Arc::new(out)))
+        let services = cfg
+            .iter()
+            .map(|(name, c)| Ok((name.clone(), Service::build(name, c)?)))
+            .collect::<Result<_>>()?;
+        Ok(Self(Arc::new(services)))
     }
 
     pub fn get(&self, name: &str) -> Option<&Service> {

@@ -15,18 +15,98 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 /// Content of an MSC4391 `command_description` state event, keyed by
-/// [`state_key`]. An empty object marks a withdrawn command.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, EventContent)]
+/// [`state_key`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, EventContent)]
 #[ruma_event(type = "org.matrix.msc4391.command_description", kind = State, state_key_type = String)]
 pub struct CommandDescriptionEventContent {
-    #[serde(default, flatten)]
-    pub fields: Map<String, Value>,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    pub description: TextBlock,
+    #[serde(default)]
+    pub parameters: Vec<ParamDescription>,
+    #[serde(
+        rename = "fi.mau.tail_parameter",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tail_parameter: Option<String>,
 }
-/// Unstable content block carrying a structured invocation (MSC4391).
-pub const INVOCATION_FIELD: &str = "org.matrix.msc4391.command";
+
+/// The empty content that withdraws a command description.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, EventContent)]
+#[ruma_event(type = "org.matrix.msc4391.command_description", kind = State, state_key_type = String)]
+pub struct BlankCommandDescriptionEventContent {}
+
+/// Extensible-events text, `{"m.text": [{"body": ...}]}`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TextBlock {
+    #[serde(rename = "m.text")]
+    pub text: Vec<TextRepresentation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TextRepresentation {
+    pub body: String,
+}
+
+impl TextBlock {
+    pub fn plain(body: &str) -> Self {
+        Self {
+            text: vec![TextRepresentation {
+                body: body.to_owned(),
+            }],
+        }
+    }
+}
+
+/// One parameter in a command description.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ParamDescription {
+    pub key: String,
+    pub schema: WireSchema,
+    pub description: TextBlock,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
+    #[serde(
+        rename = "fi.mau.default_value",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub default_value: Option<Value>,
+}
+
+/// A parameter schema as MSC4391 spells it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "schema_type", rename_all = "snake_case")]
+pub enum WireSchema {
+    Primitive {
+        #[serde(rename = "type")]
+        ty: ParamType,
+    },
+    Literal {
+        literal_type: ParamType,
+        value: String,
+    },
+    Union {
+        variants: Vec<WireSchema>,
+    },
+    Array {
+        items: Box<WireSchema>,
+    },
+}
+
+/// The `org.matrix.msc4391.command` block of a structured invocation.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct InvocationBlock {
+    pub command: String,
+    #[serde(default)]
+    pub arguments: Map<String, Value>,
+}
 
 /// The value types MSC4391 defines for parameters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ParamType {
     String,
     Integer,
@@ -63,20 +143,22 @@ pub enum Schema {
     Array(ParamType),
 }
 
-impl Schema {
-    fn to_json(&self) -> Value {
-        match self {
-            Self::Primitive(t) => json!({ "schema_type": "primitive", "type": t.as_str() }),
-            Self::Choice(choices) => json!({
-                "schema_type": "union",
-                "variants": choices.iter().map(|c| json!({
-                    "schema_type": "literal", "literal_type": "string", "value": c,
-                })).collect::<Vec<_>>(),
-            }),
-            Self::Array(t) => json!({
-                "schema_type": "array",
-                "items": { "schema_type": "primitive", "type": t.as_str() },
-            }),
+impl From<&Schema> for WireSchema {
+    fn from(schema: &Schema) -> Self {
+        match schema {
+            Schema::Primitive(ty) => Self::Primitive { ty: *ty },
+            Schema::Choice(choices) => Self::Union {
+                variants: choices
+                    .iter()
+                    .map(|c| Self::Literal {
+                        literal_type: ParamType::String,
+                        value: c.clone(),
+                    })
+                    .collect(),
+            },
+            Schema::Array(ty) => Self::Array {
+                items: Box::new(Self::Primitive { ty: *ty }),
+            },
         }
     }
 }
@@ -196,40 +278,23 @@ impl CommandSpec {
 
     /// The `content` of this command's MSC4391 description state event.
     pub fn description_content(&self) -> CommandDescriptionEventContent {
-        let text = |body: &str| json!({ "m.text": [{ "body": body }] });
-        let params: Vec<Value> = self
-            .params
-            .iter()
-            .map(|p| {
-                let mut v = json!({
-                    "key": p.key,
-                    "schema": p.schema.to_json(),
-                    "description": text(&p.description),
-                });
-                if p.optional {
-                    v["optional"] = json!(true);
-                }
-                if let Some(d) = &p.default {
-                    v["fi.mau.default_value"] = d.clone();
-                }
-                v
-            })
-            .collect();
-        let mut content = json!({
-            "command": self.name,
-            "description": text(&self.description),
-            "parameters": params,
-        });
-        if !self.aliases.is_empty() {
-            content["aliases"] = json!(self.aliases);
+        CommandDescriptionEventContent {
+            command: self.name.clone(),
+            aliases: self.aliases.clone(),
+            description: TextBlock::plain(&self.description),
+            parameters: self
+                .params
+                .iter()
+                .map(|p| ParamDescription {
+                    key: p.key.clone(),
+                    schema: (&p.schema).into(),
+                    description: TextBlock::plain(&p.description),
+                    optional: p.optional,
+                    default_value: p.default.clone(),
+                })
+                .collect(),
+            tail_parameter: self.tail.clone(),
         }
-        if let Some(tail) = &self.tail {
-            content["fi.mau.tail_parameter"] = json!(tail);
-        }
-        let Value::Object(fields) = content else {
-            unreachable!("built from an object literal")
-        };
-        CommandDescriptionEventContent { fields }
     }
 }
 
@@ -435,22 +500,14 @@ impl Commands {
     }
 
     /// Parse a structured MSC4391 invocation block.
-    pub fn parse_structured(&self, block: &Value) -> Result<Invocation, ParseError> {
-        let name = block
-            .get("command")
-            .and_then(Value::as_str)
-            .ok_or(ParseError::NotACommand)?;
+    pub fn parse_structured(&self, block: &InvocationBlock) -> Result<Invocation, ParseError> {
+        let name = block.command.trim();
         let spec = self
-            .get(name.trim())
+            .get(name)
             .ok_or_else(|| ParseError::Unknown(name.to_owned()))?;
-        let empty = Map::new();
-        let given = block
-            .get("arguments")
-            .and_then(Value::as_object)
-            .unwrap_or(&empty);
         let mut args = BTreeMap::new();
         for p in &spec.params {
-            let Some(value) = given.get(&p.key) else {
+            let Some(value) = block.arguments.get(&p.key) else {
                 continue;
             };
             let coerced = match &p.schema {
@@ -490,22 +547,24 @@ impl Commands {
         }
 
         // Longest match over command names and aliases (multi word commands).
-        let mut best: Option<(&CommandSpec, usize)> = None;
-        for spec in &self.specs {
-            for name in std::iter::once(&spec.name).chain(spec.aliases.iter()) {
+        let (spec, used) = self
+            .specs
+            .iter()
+            .flat_map(|spec| {
+                std::iter::once(&spec.name)
+                    .chain(&spec.aliases)
+                    .map(move |name| (spec, name))
+            })
+            .filter_map(|(spec, name)| {
                 let n: Vec<&str> = name.split_whitespace().collect();
                 let matches = n.len() <= toks.len()
                     && n.iter()
                         .zip(&toks)
                         .all(|(a, (_, b))| a.eq_ignore_ascii_case(b));
-                if matches && best.is_none_or(|(_, len)| n.len() > len) {
-                    best = Some((spec, n.len()));
-                }
-            }
-        }
-        let Some((spec, used)) = best else {
-            return Err(ParseError::Unknown(toks[0].1.clone()));
-        };
+                matches.then_some((spec, n.len()))
+            })
+            .max_by_key(|&(_, len)| len)
+            .ok_or_else(|| ParseError::Unknown(toks[0].1.clone()))?;
 
         let mut args = BTreeMap::new();
         let mut positional: Vec<(usize, String)> = Vec::new();
@@ -571,14 +630,11 @@ impl Commands {
                     let mut all: Vec<_> = words_iter.collect();
                     let take = all.len().saturating_sub(later);
                     let leftover = all.split_off(take);
-                    let mut items = Vec::new();
-                    for (_, w) in &all {
-                        items.push(
-                            coerce_text(*t, w).ok_or_else(|| {
-                                bad(spec, format!("invalid value for `{}`", p.key))
-                            })?,
-                        );
-                    }
+                    let items = all
+                        .iter()
+                        .map(|(_, w)| coerce_text(*t, w))
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| bad(spec, format!("invalid value for `{}`", p.key)))?;
                     args.insert(p.key.clone(), Value::Array(items));
                     words_iter = leftover.into_iter().peekable();
                 }
@@ -703,16 +759,17 @@ mod tests {
     #[test]
     fn structured() {
         let c = registry();
+        let block = |v: Value| serde_json::from_value::<InvocationBlock>(v).unwrap();
         let inv = c
-            .parse_structured(
-                &json!({"command": "yt", "arguments": {"url": "https://x", "video": true}}),
-            )
+            .parse_structured(&block(
+                json!({"command": "yt", "arguments": {"url": "https://x", "video": true}}),
+            ))
             .unwrap();
         assert_eq!(inv.source, Source::Structured);
         assert_eq!(inv.args.str("format"), Some("mp3"));
         assert!(inv.args.bool("video"));
         assert!(
-            c.parse_structured(&json!({"command": "yt", "arguments": {}}))
+            c.parse_structured(&block(json!({"command": "yt", "arguments": {}})))
                 .is_err()
         );
     }
@@ -720,12 +777,42 @@ mod tests {
     #[test]
     fn description_shape() {
         let c = registry();
-        let d = c.get("say").unwrap().description_content().fields;
+        let wire =
+            |name: &str| serde_json::to_value(c.get(name).unwrap().description_content()).unwrap();
+        let d = wire("say");
         assert_eq!(d["command"], "say");
+        assert_eq!(d["description"]["m.text"][0]["body"], "Repeat text");
         assert_eq!(d["fi.mau.tail_parameter"], "text");
+        assert_eq!(d["parameters"][0]["schema"]["schema_type"], "primitive");
         assert_eq!(d["parameters"][0]["schema"]["type"], "string");
-        let d = c.get("yt").unwrap().description_content().fields;
-        assert_eq!(d["parameters"][1]["schema"]["schema_type"], "union");
-        assert_eq!(d["parameters"][1]["optional"], true);
+        assert!(d.get("aliases").is_none());
+        assert!(d["parameters"][0].get("optional").is_none());
+        let d = wire("yt");
+        assert_eq!(d["aliases"], json!(["youtube"]));
+        let format = &d["parameters"][1];
+        assert_eq!(format["optional"], true);
+        assert_eq!(format["fi.mau.default_value"], "mp3");
+        assert_eq!(format["schema"]["schema_type"], "union");
+        assert_eq!(
+            format["schema"]["variants"][0],
+            json!({"schema_type": "literal", "literal_type": "string", "value": "mp3"})
+        );
+    }
+
+    #[test]
+    fn description_round_trips() {
+        let c = registry();
+        for spec in c.specs() {
+            let content = spec.description_content();
+            let back: CommandDescriptionEventContent =
+                serde_json::from_value(serde_json::to_value(&content).unwrap()).unwrap();
+            assert_eq!(back, content);
+        }
+        // a withdrawn (blank) description is not a description
+        assert!(serde_json::from_value::<CommandDescriptionEventContent>(json!({})).is_err());
+        assert_eq!(
+            serde_json::to_value(BlankCommandDescriptionEventContent {}).unwrap(),
+            json!({})
+        );
     }
 }
