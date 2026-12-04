@@ -1,0 +1,428 @@
+//! The bot: owns the client, the plugins and the command registry, and turns
+//! sync events into plugin calls.
+
+use std::{collections::HashMap, sync::Arc, time::Duration};
+
+use anyhow::{Result, bail};
+use futures_util::{StreamExt, TryStreamExt, stream};
+use matrix_sdk::{
+    Client, Room, RoomState,
+    config::SyncSettings,
+    deserialized_responses::SyncOrStrippedState,
+    event_handler::RawEvent,
+    ruma::{
+        OwnedUserId, UserId,
+        events::{
+            SyncStateEvent,
+            room::{
+                member::{MembershipState, StrippedRoomMemberEvent, SyncRoomMemberEvent},
+                message::{MessageType, OriginalSyncRoomMessageEvent, Relation},
+            },
+        },
+    },
+};
+use serde_json::Value;
+use tracing::{debug, error, info, warn};
+
+use crate::{
+    command::{self, CommandDescriptionEventContent, Commands, Invocation, ParseError, Source},
+    config::{Config, matches_list},
+    plugin::{Ctx, Plugin, Setup},
+    services::Services,
+    session::{self, Paths},
+};
+
+/// Retry delay for sync failures; gives up only when the session is gone.
+#[derive(Default)]
+struct Backoff(u32);
+
+impl Backoff {
+    async fn wait(&mut self, e: matrix_sdk::Error) -> Result<()> {
+        use matrix_sdk::ruma::api::error::ErrorKind;
+        if let Some(ErrorKind::UnknownToken(_)) = e.client_api_error_kind() {
+            bail!(
+                "the access token was rejected ({e}); delete session.json and store/ in the data dir and log in again (or issue a new token)"
+            );
+        }
+        let secs = 2u64.pow(self.0.min(6)); // up to ~1 minute
+        self.0 += 1;
+        warn!("sync failed, retrying in {secs}s: {e}");
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+        Ok(())
+    }
+}
+
+struct Inner {
+    client: Client,
+    config: Config,
+    services: Services,
+    user_id: OwnedUserId,
+    plugins: Vec<Arc<dyn Plugin>>,
+    commands: Commands,
+    /// command name -> index into `plugins`
+    owners: HashMap<String, usize>,
+}
+
+/// Cheap to clone handle to the running bot.
+#[derive(Clone)]
+pub struct Bot(Arc<Inner>);
+
+impl Bot {
+    /// Log in and load every enabled plugin from `plugins::PLUGINS`.
+    pub async fn new(config: Config) -> Result<(Self, Paths)> {
+        let services = Services::from_config(&config.services)?;
+        let (client, paths) = session::connect(&config).await?;
+        let user_id = client.user_id().expect("logged in").to_owned();
+
+        let mut plugins: Vec<Arc<dyn Plugin>> = Vec::new();
+        for (name, load) in crate::plugins::PLUGINS {
+            if config.bot.disabled_plugins.iter().any(|d| d == name) {
+                info!(plugin = name, "disabled by config");
+                continue;
+            }
+            let mut table = config.plugins.get(*name).cloned().unwrap_or_default();
+            let configured = config.plugins.contains_key(*name);
+            if let Some(toml::Value::Boolean(false)) = table.remove("enabled") {
+                info!(plugin = name, "disabled by its table");
+                continue;
+            }
+            let setup = Setup {
+                name,
+                table,
+                configured,
+                services: &services,
+                config: &config,
+            };
+            match load(&setup)? {
+                Some(p) => {
+                    info!(plugin = name, "loaded");
+                    plugins.push(p);
+                }
+                None => info!(plugin = name, "not configured, skipped"),
+            }
+        }
+
+        let mut specs = Vec::new();
+        let mut owners = HashMap::new();
+        for (i, p) in plugins.iter().enumerate() {
+            for spec in p.commands() {
+                for name in std::iter::once(&spec.name).chain(&spec.aliases) {
+                    if let Some(prev) = owners.insert(name.clone(), i) {
+                        bail!(
+                            "command `{name}` is claimed by both {} and {}",
+                            plugins[prev].name(),
+                            p.name()
+                        );
+                    }
+                }
+                specs.push(spec);
+            }
+        }
+
+        let bot = Self(Arc::new(Inner {
+            client,
+            config,
+            services,
+            user_id,
+            plugins,
+            commands: Commands::new(specs),
+            owners,
+        }));
+        Ok((bot, paths))
+    }
+
+    pub fn client(&self) -> &Client {
+        &self.0.client
+    }
+    pub fn config(&self) -> &Config {
+        &self.0.config
+    }
+    pub fn services(&self) -> &Services {
+        &self.0.services
+    }
+    pub fn commands(&self) -> &Commands {
+        &self.0.commands
+    }
+    pub fn user_id(&self) -> &UserId {
+        &self.0.user_id
+    }
+    /// The prefix shown in help and usage texts.
+    pub fn prefix(&self) -> &str {
+        self.config()
+            .bot
+            .prefixes
+            .first()
+            .map_or("!", String::as_str)
+    }
+
+    pub fn is_allowed(&self, user: &UserId) -> bool {
+        let bot = &self.config().bot;
+        bot.allowed_users.is_empty()
+            || matches_list(&bot.allowed_users, user.as_str())
+            || matches_list(&bot.admins, user.as_str())
+    }
+
+    pub fn is_admin(&self, user: &UserId) -> bool {
+        matches_list(&self.config().bot.admins, user.as_str())
+    }
+
+    /// Sync forever.
+    pub async fn run(self, paths: Paths) -> Result<()> {
+        let client = self.client().clone();
+
+        // Initial sync without handlers so we don't answer old messages.
+        info!("initial sync");
+        let mut backoff = Backoff::default();
+        loop {
+            match client.sync_once(SyncSettings::default()).await {
+                Ok(_) => break,
+                Err(e) => backoff.wait(e).await?,
+            }
+        }
+        if let Err(e) = session::ensure_keys(&client, &paths).await {
+            error!("setting up encryption keys failed: {e:#}");
+        }
+
+        let bot = self.clone();
+        client.add_event_handler(
+            move |ev: OriginalSyncRoomMessageEvent, room: Room, raw: RawEvent| {
+                let bot = bot.clone();
+                async move { bot.on_message(ev, room, raw).await }
+            },
+        );
+        let bot = self.clone();
+        client.add_event_handler(move |ev: StrippedRoomMemberEvent, room: Room| {
+            let bot = bot.clone();
+            async move { bot.on_invite(ev, room).await }
+        });
+        let bot = self.clone();
+        client.add_event_handler(move |ev: SyncRoomMemberEvent, room: Room| {
+            let bot = bot.clone();
+            async move {
+                if ev.state_key() == bot.user_id()
+                    && *ev.membership() == MembershipState::Join
+                    && ev
+                        .as_original()
+                        .and_then(|o| o.unsigned.prev_content.as_ref())
+                        .is_none_or(|prev| prev.membership != MembershipState::Join)
+                {
+                    bot.advertise(&room).await;
+                }
+            }
+        });
+
+        for room in client.joined_rooms() {
+            let bot = self.clone();
+            tokio::spawn(async move { bot.advertise(&room).await });
+        }
+        // invites that arrived while the bot was offline
+        for room in client.invited_rooms() {
+            match room.invite_details().await {
+                Ok(invite) => self.accept_invite(room, &invite.inviter_id),
+                Err(e) => warn!(room = %room.room_id(), "reading invite failed: {e}"),
+            }
+        }
+        for p in &self.0.plugins {
+            if let Err(e) = p.start(&self).await {
+                error!(plugin = p.name(), "start failed: {e:#}");
+            }
+        }
+
+        info!(user = %self.user_id(), commands = self.commands().specs().len(), "ready");
+        // `sync` resumes from the stored token, so retrying never replays
+        // events we already handled.
+        let mut backoff = Backoff::default();
+        loop {
+            if let Err(e) = client.sync(SyncSettings::default()).await {
+                backoff.wait(e).await?;
+            }
+        }
+    }
+
+    async fn on_invite(&self, ev: StrippedRoomMemberEvent, room: Room) {
+        if ev.state_key == self.user_id() {
+            self.accept_invite(room, &ev.sender);
+        }
+    }
+
+    fn accept_invite(&self, room: Room, inviter: &UserId) {
+        if !self.config().bot.autojoin {
+            return;
+        }
+        if !self.is_allowed(inviter) {
+            info!(room = %room.room_id(), %inviter, "ignoring invite from a user not allowed");
+            return;
+        }
+        tokio::spawn(async move {
+            // the server may not be ready for the join right away
+            for attempt in 0..5u32 {
+                match room.join().await {
+                    Ok(_) => {
+                        info!(room = %room.room_id(), "joined");
+                        return;
+                    }
+                    Err(e) => {
+                        warn!(room = %room.room_id(), attempt, "join failed: {e}");
+                        tokio::time::sleep(Duration::from_secs(2u64.pow(attempt))).await;
+                    }
+                }
+            }
+        });
+    }
+
+    async fn on_message(&self, ev: OriginalSyncRoomMessageEvent, room: Room, raw: RawEvent) {
+        if ev.sender == self.user_id() || room.state() != RoomState::Joined {
+            return;
+        }
+        if matches!(ev.content.relates_to, Some(Relation::Replacement(_))) {
+            return; // edits
+        }
+        let MessageType::Text(text) = &ev.content.msgtype else {
+            return;
+        };
+        if !self.is_allowed(&ev.sender) {
+            return;
+        }
+
+        let raw: Value = serde_json::from_str(raw.get()).unwrap_or_default();
+        let content = &raw["content"];
+        let parsed = match content.get(command::INVOCATION_FIELD) {
+            Some(block) => {
+                // a structured command addressed to another bot
+                let mentions = content["m.mentions"]["user_ids"].as_array();
+                if mentions.is_some_and(|m| !m.iter().any(|u| u == self.user_id().as_str())) {
+                    return;
+                }
+                self.commands().parse_structured(block)
+            }
+            None => self
+                .commands()
+                .parse_text(&text.body, &self.config().bot.prefixes),
+        };
+
+        let ctx = Ctx {
+            bot: self.clone(),
+            room,
+            sender: ev.sender.clone(),
+            event_id: ev.event_id.clone(),
+            body: text.body.clone(),
+        };
+
+        match parsed {
+            Ok(invocation) => {
+                tokio::spawn(async move { ctx.bot.dispatch(&ctx, invocation).await });
+            }
+            Err(ParseError::NotACommand) => {
+                for p in &self.0.plugins {
+                    if let Err(e) = p.on_message(&ctx).await {
+                        warn!(plugin = p.name(), "on_message failed: {e:#}");
+                    }
+                }
+            }
+            Err(ParseError::Unknown(name)) => {
+                // Text commands may belong to another bot sharing the prefix;
+                // only complain when the client addressed us explicitly.
+                if content.get(command::INVOCATION_FIELD).is_some() {
+                    let _ = ctx.reply(format!("unknown command `{name}`")).await;
+                }
+                debug!(%name, "unknown command");
+            }
+            Err(ParseError::BadArgs { command, reason }) => {
+                let usage = self
+                    .commands()
+                    .get(&command)
+                    .map(|s| s.usage(self.prefix()))
+                    .unwrap_or_default();
+                let _ = ctx.reply(format!("{reason}\n\nusage: `{usage}`")).await;
+            }
+        }
+    }
+
+    async fn dispatch(&self, ctx: &Ctx, invocation: Invocation) {
+        let Some(&owner) = self.0.owners.get(&invocation.command) else {
+            return;
+        };
+        let spec = self.commands().get(&invocation.command);
+        if spec.is_some_and(|s| s.admin_only) && !ctx.is_admin() {
+            let _ = ctx.reply("that command is for admins only").await;
+            return;
+        }
+        let plugin = &self.0.plugins[owner];
+        info!(
+            plugin = plugin.name(),
+            command = %invocation.command,
+            sender = %ctx.sender,
+            structured = invocation.source == Source::Structured,
+            "command"
+        );
+        let _ = ctx.room.typing_notice(true).await;
+        let result = plugin.on_command(ctx, &invocation).await;
+        let _ = ctx.room.typing_notice(false).await;
+        if let Err(e) = result {
+            warn!(plugin = plugin.name(), command = %invocation.command, "failed: {e:#}");
+            let _ = ctx.reply(format!("⚠️ {e:#}")).await;
+        }
+    }
+
+    /// Publish MSC4391 command descriptions to a room, updating changed ones
+    /// and blanking descriptions of commands that no longer exist.
+    pub async fn advertise(&self, room: &Room) {
+        if !self.config().bot.advertise_commands {
+            return;
+        }
+        if let Err(e) = self.try_advertise(room).await {
+            warn!(room = %room.room_id(), "could not publish command descriptions: {e:#}");
+        }
+    }
+
+    async fn try_advertise(&self, room: &Room) -> Result<()> {
+        let me = self.user_id();
+        let existing: HashMap<String, CommandDescriptionEventContent> = room
+            .get_state_events_static::<CommandDescriptionEventContent>()
+            .await?
+            .into_iter()
+            .filter_map(|raw| match raw.deserialize().ok()? {
+                SyncOrStrippedState::Sync(SyncStateEvent::Original(ev)) if ev.sender == me => {
+                    Some((ev.state_key, ev.content))
+                }
+                _ => None,
+            })
+            .collect();
+
+        let wanted: HashMap<String, CommandDescriptionEventContent> = self
+            .commands()
+            .specs()
+            .iter()
+            .map(|spec| {
+                let key = command::state_key(&spec.name, me.as_str());
+                (key, spec.description_content())
+            })
+            .collect();
+
+        // Changed or new descriptions, then blanks for commands that went away.
+        let updates = wanted
+            .iter()
+            .filter(|(key, content)| existing.get(*key) != Some(content))
+            .map(|(key, content)| (key.clone(), content.clone()))
+            .chain(
+                existing
+                    .iter()
+                    .filter(|(key, content)| {
+                        !content.fields.is_empty() && !wanted.contains_key(*key)
+                    })
+                    .map(|(key, _)| (key.clone(), CommandDescriptionEventContent::default())),
+            );
+
+        let changed = stream::iter(updates)
+            .then(
+                |(key, content)| async move { room.send_state_event_for_key(&key, content).await },
+            )
+            .try_collect::<Vec<_>>()
+            .await?
+            .len();
+        if changed > 0 {
+            info!(room = %room.room_id(), changed, "published command descriptions");
+        }
+        Ok(())
+    }
+}

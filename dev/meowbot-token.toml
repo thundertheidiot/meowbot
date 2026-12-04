@@ -1,0 +1,22 @@
+# token login variant of dev/meowbot.toml: first start adopts dev/data/meowtoken.token
+# (a token from the admin room, see dev/issue-token.py). See dev/e2e.md "token login".
+[matrix]
+homeserver = "http://127.0.0.1:6167"
+user = "meowtoken"
+# no password: first start uses the access token below (see dev/issue-token.py)
+access_token_file = "dev/data/meowtoken.token"
+data_dir = "dev/data/bot-token"
+
+[bot]
+prefixes = ["!", "/"]
+admins = ["@tester:localhost"]
+
+# MeTube at a local test instance, see dev/README.md (MeTube section)
+[services.metube]
+url = "http://127.0.0.1:8081"
+timeout_secs = 30
+
+[plugins.metube]
+audio_format = "mp3"
+notify_on_finish = true
+finish_timeout_mins = 10

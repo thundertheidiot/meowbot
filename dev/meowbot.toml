@@ -1,0 +1,20 @@
+# config for the local test homeserver (see dev/README.md)
+[matrix]
+homeserver = "http://127.0.0.1:6167"
+user = "meowbot"
+password = "meowbot"
+data_dir = "dev/data/bot"
+
+[bot]
+prefixes = ["!", "/"]
+admins = ["@tester:localhost"]
+
+# MeTube at a local test instance, see dev/README.md (MeTube section)
+[services.metube]
+url = "http://127.0.0.1:8081"
+timeout_secs = 30
+
+[plugins.metube]
+audio_format = "mp3"
+notify_on_finish = true
+finish_timeout_mins = 10
