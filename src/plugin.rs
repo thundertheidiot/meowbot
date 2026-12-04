@@ -2,7 +2,7 @@
 //!
 //! A plugin declares commands (which become MSC4391 descriptions and get
 //! parsed for it) and reacts to them; it can also watch every message or run
-//! background tasks. See `plugins/ping.rs` for the smallest example.
+//! background tasks. See `plugins/help.rs` for a small example.
 
 use std::sync::Arc;
 

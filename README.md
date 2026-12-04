@@ -33,7 +33,7 @@ A pluggable Matrix bot in Rust (matrix-sdk 0.20).
 - **Polls as a selection interface.** `bot.polls().ask(...)` posts an
   MSC3381 poll and resolves to the first valid answer (optionally only the
   asker's), ending the poll; unanswered polls can expire.
-- **Plugins:** `help`, `ping`/`echo`, `poll` (a demo poll), `metube`
+- **Plugins:** `help`, `metube`
   (`!yt <url>` queues an audio download on MeTube) `radarr`
   (`!movie <title>`) and `sonarr` (`!series [--anime] <title>`), which search,
   post the results as a poll and add the pick, then let you pick the release

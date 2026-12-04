@@ -29,7 +29,7 @@ power levels tester=100, meowbot=50:
 
 Plain room only (the encrypted room can't be written over plain HTTP):
 
-    python3 dev/send-as-tester.py "$(cat dev/data/plain_room_id)" "!ping"
+    python3 dev/send-as-tester.py "$(cat dev/data/plain_room_id)" "!help"
     python3 dev/send-as-tester.py ROOM_ID "text" --json '{"org.matrix.msc4391.command": {...}}'
 
 Logs in as tester (token cached in `dev/data/tester_token`), sends, then polls up to
