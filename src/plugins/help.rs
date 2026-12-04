@@ -7,6 +7,7 @@ use async_trait::async_trait;
 
 use crate::{
     command::{CommandSpec, Invocation, Param},
+    markdown::code,
     plugin::{Ctx, Plugin, Setup},
 };
 
@@ -36,7 +37,7 @@ impl Plugin for Help {
         if let Some(name) = inv.args.str("command") {
             let name = name.trim_start_matches(prefix);
             let Some(spec) = bot.commands().get(name) else {
-                ctx.reply(format!("no command `{name}`")).await?;
+                ctx.reply(format!("no command {}", code(name))).await?;
                 return Ok(());
             };
             let aliases = if spec.aliases.is_empty() {

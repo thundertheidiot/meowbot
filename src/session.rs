@@ -11,7 +11,9 @@
 //!   session.json       access token + device id
 //!   store/             encrypted matrix-sdk state and crypto store
 //!   store-passphrase   generated, protects store/
-//!   recovery-key       generated, restores keys/backup if the store is lost
+//!   recovery-key       generated, restores keys/backup if the store is lost;
+//!                      that only helps if a copy of it lives outside data_dir,
+//!                      so back it up after first start
 
 use std::{
     fs,
@@ -229,7 +231,12 @@ pub async fn ensure_keys(client: &Client, paths: &Paths) -> Result<()> {
     let key_path = paths.recovery_key();
     match recovery.state() {
         RecoveryState::Enabled => info!("recovery enabled, all secrets available locally"),
-        RecoveryState::Disabled | RecoveryState::Unknown => {
+        // Not yet known: enabling now could replace the account's existing
+        // secret storage, and with it the key to every older backup.
+        RecoveryState::Unknown => {
+            warn!("recovery state not known yet, leaving recovery alone until the next start");
+        }
+        RecoveryState::Disabled => {
             info!("enabling recovery and key backup");
             let key = recovery
                 .enable()
@@ -237,7 +244,11 @@ pub async fn ensure_keys(client: &Client, paths: &Paths) -> Result<()> {
                 .await
                 .context("enabling recovery")?;
             write_secret(&key_path, &key)?;
-            info!(path = %key_path.display(), "saved the generated recovery key");
+            warn!(
+                path = %key_path.display(),
+                "saved the generated recovery key; copy it somewhere outside the data dir, \
+                 it is what restores the bot's keys if the data dir is lost"
+            );
         }
         RecoveryState::Incomplete => match fs::read_to_string(&key_path) {
             Ok(key) => {

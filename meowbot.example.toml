@@ -24,7 +24,10 @@ autojoin = true
 advertise_commands = true
 disabled_plugins = []
 
-# local services plugins can use, by name
+# local services plugins can use, by name. With the NixOS module, hand secret
+# files over with services.meowbot.credentials.<name> and point header_files
+# etc. at /run/credentials/meowbot.service/<name>: settings land in the world
+# readable nix store, and the service's DynamicUser can't read /run/secrets.
 # [services.example]
 # url = "https://example.nya.meowcloud.net"
 # headers = { "X-Api-Key" = "..." }

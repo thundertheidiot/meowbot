@@ -24,6 +24,7 @@ use tracing::warn;
 
 use crate::{
     command::{Args, CommandSpec, Invocation, Param},
+    markdown::{code, escape, link_url},
     plugin::{Ctx, Plugin, Setup},
     polls::{Answer, MAX_ANSWERS},
     services::Service,
@@ -443,6 +444,7 @@ impl Item {
 
     pub fn imdb_link(&self) -> Option<String> {
         self.str("imdbId")
+            .filter(|id| id.chars().all(|c| c.is_ascii_alphanumeric()))
             .map(|id| format!("https://www.imdb.com/title/{id}/"))
     }
 }
@@ -622,8 +624,8 @@ pub fn add_body<K: Kind>(
 
 /// `**Title (Year)**`, linked when there is a page for it.
 pub fn describe<K: Kind>(item: &Item) -> String {
-    let text = format!("**{}**", crate::plugin::escape_markdown(&item.name()));
-    match K::link(item) {
+    let text = format!("**{}**", escape(&item.name()));
+    match K::link(item).as_deref().and_then(link_url) {
         Some(link) => format!("[{text}]({link})"),
         None => text,
     }
@@ -634,7 +636,11 @@ fn overview(item: &Item) -> String {
         .as_deref()
         .map(str::trim)
         .filter(|o| !o.is_empty())
-        .map(|o| format!("\n\n> {}", truncate(o, MAX_OVERVIEW_CHARS)))
+        .map(|o| {
+            // one quoted paragraph, so a line break can't end the quote
+            let flat = o.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("\n\n> {}", escape(&truncate(&flat, MAX_OVERVIEW_CHARS)))
+        })
         .unwrap_or_default()
 }
 
@@ -797,7 +803,7 @@ impl<K: Kind> Library<K> {
     ) -> Result<()> {
         ctx.reply(format!(
             "🔎 searching releases of {}…",
-            crate::plugin::escape_markdown(&item.name())
+            escape(&item.name())
         ))
         .await?;
         let mut releases = self.releases(id, part).await?;
@@ -825,11 +831,8 @@ impl<K: Kind> Library<K> {
         offer(ctx, &question, labels, timeout, move |ctx, i| async move {
             let r = &releases[i];
             me.grab(r).await?;
-            ctx.reply(format!(
-                "⬇️ grabbing **{}**",
-                crate::plugin::escape_markdown(&r.title)
-            ))
-            .await?;
+            ctx.reply(format!("⬇️ grabbing **{}**", escape(&r.title)))
+                .await?;
             Ok(())
         })
         .await
@@ -908,7 +911,7 @@ impl<K: Kind> Plugin for Library<K> {
         }
         let mut items = self.lookup(&query).await?;
         if items.is_empty() {
-            ctx.reply(format!("no {} found for `{query}`", K::NOUN))
+            ctx.reply(format!("no {} found for {}", K::NOUN, code(&query)))
                 .await?;
             return Ok(());
         }
@@ -1044,6 +1047,8 @@ pub(crate) mod tests {
         assert!(items[1].in_library());
         assert_eq!(items[1].int("tmdbId"), None);
         assert_eq!(items[1].imdb_link(), None);
+        let odd = Item::from_raw(json!({"title": "C", "imdbId": "tt1) [x](y"})).unwrap();
+        assert_eq!(odd.imdb_link(), None);
         assert!(parse_items(json!({"message": "nope"})).is_err());
     }
 

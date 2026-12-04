@@ -174,13 +174,13 @@ mod tests {
             [services.metube]
             url = "http://localhost:8081"
             [plugins.metube]
-            format = "opus"
+            audio_format = "opus"
             "#,
         )
         .unwrap();
         assert_eq!(c.bot.prefixes, vec!["!", "/"]);
         assert!(c.bot.autojoin);
-        assert_eq!(c.plugins["metube"]["format"].as_str(), Some("opus"));
+        assert_eq!(c.plugins["metube"]["audio_format"].as_str(), Some("opus"));
     }
 
     #[test]

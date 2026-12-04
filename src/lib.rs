@@ -6,10 +6,12 @@
 //! - [`services`]: HTTP clients for local services from the config.
 //! - [`plugins`]: the built in plugins and the registry new ones are added to.
 //! - [`polls`]: polls as a selection interface for plugins.
+//! - [`markdown`]: putting outside text into markdown replies safely.
 
 pub mod bot;
 pub mod command;
 pub mod config;
+pub mod markdown;
 pub mod plugin;
 pub mod plugins;
 pub mod polls;

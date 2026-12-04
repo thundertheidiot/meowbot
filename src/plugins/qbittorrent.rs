@@ -31,9 +31,12 @@ use matrix_sdk::{
     Room, RoomState,
     ruma::{
         OwnedRoomAliasId, OwnedRoomId,
-        events::room::message::{
-            FileMessageEventContent, MessageType, OriginalSyncRoomMessageEvent, Relation,
-            RoomMessageEventContent,
+        events::room::{
+            MediaSource,
+            message::{
+                FileMessageEventContent, MessageType, OriginalSyncRoomMessageEvent, Relation,
+                RoomMessageEventContent,
+            },
         },
     },
 };
@@ -45,7 +48,8 @@ use super::arr::{human_size, truncate};
 use crate::{
     bot::Bot,
     command::{CommandSpec, Invocation, Param},
-    plugin::{Ctx, Plugin, Setup, escape_markdown},
+    markdown::{code, escape as escape_markdown},
+    plugin::{Ctx, Plugin, Setup},
     services::Service,
 };
 
@@ -67,7 +71,7 @@ pub struct Config {
     /// WebUI login, when the bot isn't in the auth whitelist.
     pub username: Option<String>,
     pub password_file: Option<PathBuf>,
-    /// Only admins may run `!downloads`.
+    /// Only admins may run `!downloads` and `!torrent`.
     pub admin_only: bool,
 }
 
@@ -223,24 +227,37 @@ impl Source {
     }
 }
 
-/// Where a bencoded value starting at `i` ends (exclusive).
-fn bencode_end(data: &[u8], i: usize) -> Option<usize> {
-    match *data.get(i)? {
-        b'i' => Some(i + data[i..].iter().position(|&b| b == b'e')? + 1),
-        b'l' | b'd' => {
-            let mut j = i + 1;
-            while *data.get(j)? != b'e' {
-                j = bencode_end(data, j)?;
+/// Where the bencoded value starting at `start` ends (exclusive). Walks
+/// nested lists and dicts with a depth counter instead of recursing, so a
+/// hostile file of `llll…` can't overflow the stack, and lengths are added
+/// with overflow checks, so the end is always past `start`.
+fn bencode_end(data: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    let mut depth = 0usize;
+    loop {
+        match *data.get(i)? {
+            b'i' => i = i + data[i..].iter().position(|&b| b == b'e')? + 1,
+            b'l' | b'd' => {
+                depth += 1;
+                i += 1;
             }
-            Some(j + 1)
+            b'e' if depth > 0 => {
+                depth -= 1;
+                i += 1;
+            }
+            b'0'..=b'9' => {
+                let colon = i + data[i..].iter().position(|&b| b == b':')?;
+                let len: usize = std::str::from_utf8(&data[i..colon]).ok()?.parse().ok()?;
+                i = colon.checked_add(1)?.checked_add(len)?;
+                if i > data.len() {
+                    return None;
+                }
+            }
+            _ => return None,
         }
-        b'0'..=b'9' => {
-            let colon = i + data[i..].iter().position(|&b| b == b':')?;
-            let len: usize = std::str::from_utf8(&data[i..colon]).ok()?.parse().ok()?;
-            let end = colon + 1 + len;
-            (end <= data.len()).then_some(end)
+        if depth == 0 {
+            return Some(i);
         }
-        _ => None,
     }
 }
 
@@ -499,9 +516,61 @@ pub fn download_line(t: &Info) -> String {
     line
 }
 
-/// Torrents added with `!magnet`, by hash, waiting to be reported in their thread.
-type Requests = Arc<Mutex<HashMap<String, Ctx>>>;
-/// Most `!magnet` torrents waited on at once.
+/// Torrents added with `!torrent`, waiting to be reported in their thread.
+pub struct Pending<T = Ctx> {
+    /// hash -> (when it was added, in insertion order; who asked)
+    by_hash: HashMap<String, (u64, T)>,
+    next: u64,
+}
+
+impl<T> Default for Pending<T> {
+    fn default() -> Self {
+        Self {
+            by_hash: HashMap::new(),
+            next: 0,
+        }
+    }
+}
+
+impl<T> Pending<T> {
+    /// Remember who asked for `hash`, forgetting the oldest request when full.
+    fn insert(&mut self, hash: String, ctx: T) {
+        if self.by_hash.len() >= MAX_REQUESTS
+            && !self.by_hash.contains_key(&hash)
+            && let Some(oldest) = self
+                .by_hash
+                .iter()
+                .min_by_key(|(_, (seq, _))| *seq)
+                .map(|(h, _)| h.clone())
+        {
+            self.by_hash.remove(&oldest);
+        }
+        self.by_hash.insert(hash, (self.next, ctx));
+        self.next += 1;
+    }
+
+    fn remove(&mut self, hash: &str) -> Option<T> {
+        self.by_hash.remove(hash).map(|(_, ctx)| ctx)
+    }
+
+    /// Take the requests whose torrent is already finished: added complete,
+    /// or finished before the request was recorded, so no change will ever
+    /// announce them.
+    fn take_finished(&mut self, torrents: &HashMap<String, Torrent>) -> Vec<(T, Torrent)> {
+        let done: Vec<String> = self
+            .by_hash
+            .keys()
+            .filter(|h| torrents.get(*h).is_some_and(Torrent::done))
+            .cloned()
+            .collect();
+        done.into_iter()
+            .filter_map(|h| Some((self.remove(&h)?, torrents.get(&h)?.clone())))
+            .collect()
+    }
+}
+
+type Requests = Arc<Mutex<Pending>>;
+/// Most `!torrent` torrents waited on at once.
 const MAX_REQUESTS: usize = 256;
 
 pub struct Qbittorrent {
@@ -592,6 +661,12 @@ async fn watch(bot: Bot, client: Arc<Client>, cfg: Config, requests: Requests) {
                         }
                     }
                 }
+                let already = requests.lock().unwrap().take_finished(&state.torrents);
+                for (ctx, t) in already {
+                    if let Err(e) = ctx.reply(finished_text(&t)).await {
+                        warn!("qbittorrent: replying failed: {e:#}");
+                    }
+                }
             }
             Err(e) => {
                 // warn once per outage, not every poll
@@ -662,13 +737,10 @@ impl Qbittorrent {
         self.client.add(&source, category.as_deref()).await?;
         let hash = source.hash();
         if let Some(hash) = &hash {
-            let mut requests = self.requests.lock().unwrap();
-            if requests.len() >= MAX_REQUESTS
-                && let Some(old) = requests.keys().next().cloned()
-            {
-                requests.remove(&old);
-            }
-            requests.insert(hash.clone(), ctx.clone());
+            self.requests
+                .lock()
+                .unwrap()
+                .insert(hash.clone(), ctx.clone());
         }
         let _ = ctx.react("⬇️").await;
         let tail = if hash.is_some() {
@@ -742,7 +814,7 @@ pub fn torrent_name(file: &FileMessageEventContent) -> Result<String> {
     let mime = file.info.as_ref().and_then(|i| i.mimetype.as_deref());
     if !name.to_ascii_lowercase().ends_with(".torrent") && mime != Some("application/x-bittorrent")
     {
-        bail!("`{name}` doesn't look like a .torrent file");
+        bail!("{} doesn't look like a .torrent file", code(&name));
     }
     Ok(name)
 }
@@ -756,19 +828,81 @@ async fn download_torrent(bot: &Bot, file: &FileMessageEventContent) -> Result<S
         .and_then(|i| i.size)
         .is_some_and(|s| u64::from(s) > MAX_TORRENT_BYTES as u64)
     {
-        bail!("`{name}` is too big for a .torrent file");
+        bail!("{} is too big for a .torrent file", code(&name));
     }
-    let bytes = bot
-        .client()
-        .media()
-        .get_file(file, false)
+    let bytes = download_capped(bot.client(), &file.source, MAX_TORRENT_BYTES)
         .await
-        .context("downloading the file")?
-        .ok_or_else(|| anyhow::anyhow!("the file message has no file"))?;
-    if bytes.len() > MAX_TORRENT_BYTES || bytes.first() != Some(&b'd') {
-        bail!("`{name}` is not a valid .torrent file");
+        .context("downloading the file")?;
+    if bytes.first() != Some(&b'd') {
+        bail!("{} is not a valid .torrent file", code(&name));
     }
     Ok(Source::File { name, bytes })
+}
+
+/// Download a file from the homeserver, giving up once it passes `max`
+/// bytes, and decrypt it when it is encrypted. matrix-sdk's own download
+/// reads the whole body whatever its size, and the size in the event is only
+/// what the sender claims.
+async fn download_capped(
+    client: &matrix_sdk::Client,
+    source: &MediaSource,
+    max: usize,
+) -> Result<Vec<u8>> {
+    let uri = match source {
+        MediaSource::Plain(uri) => uri,
+        MediaSource::Encrypted(file) => &file.url,
+    };
+    let (server, media_id) = uri.parts().context("the file has a bad mxc:// URI")?;
+    let token = client.access_token().context("not logged in")?;
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()?;
+    let homeserver = client.homeserver();
+    let authed = homeserver.join(&format!(
+        "_matrix/client/v1/media/download/{server}/{media_id}"
+    ))?;
+    let mut resp = http.get(authed).bearer_auth(&token).send().await?;
+    // servers without authenticated media (MSC3916) don't know the endpoint
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if status != StatusCode::METHOD_NOT_ALLOWED && !body.contains("M_UNRECOGNIZED") {
+            bail!("the homeserver answered HTTP {status}");
+        }
+        let legacy = homeserver.join(&format!("_matrix/media/v3/download/{server}/{media_id}"))?;
+        resp = http
+            .get(legacy)
+            .bearer_auth(&token)
+            .send()
+            .await?
+            .error_for_status()
+            .context("the homeserver refused the download")?;
+    }
+    if resp.content_length().is_some_and(|n| n > max as u64) {
+        bail!("the file is bigger than {}", human_size(max as u64));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if bytes.len() + chunk.len() > max {
+            bail!("the file is bigger than {}", human_size(max as u64));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    match source {
+        MediaSource::Plain(_) => Ok(bytes),
+        MediaSource::Encrypted(file) => {
+            use std::io::Read;
+            let mut cursor = std::io::Cursor::new(bytes);
+            let mut reader =
+                matrix_sdk_crypto::AttachmentDecryptor::new(&mut cursor, (**file).clone().into())
+                    .context("the file's encryption info is unusable")?;
+            let mut plain = Vec::new();
+            reader
+                .read_to_end(&mut plain)
+                .context("decrypting the file")?;
+            Ok(plain)
+        }
+    }
 }
 
 /// Check the config; the plugin needs a `[services.qbittorrent]` table.
@@ -859,6 +993,61 @@ impl Plugin for Qbittorrent {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pending_requests_evict_oldest_and_settle_finished() {
+        use std::collections::HashMap;
+
+        use super::{MAX_REQUESTS, Pending, Torrent};
+        let mut p: Pending<usize> = Pending::default();
+        for i in 0..MAX_REQUESTS {
+            p.insert(format!("h{i}"), i);
+        }
+        p.insert("new".into(), 999);
+        assert_eq!(p.by_hash.len(), MAX_REQUESTS);
+        assert!(!p.by_hash.contains_key("h0"), "the oldest goes first");
+        assert!(p.by_hash.contains_key("h1"));
+        let torrents = HashMap::from([
+            (
+                "h1".to_owned(),
+                Torrent {
+                    progress: 1.0,
+                    ..Torrent::default()
+                },
+            ),
+            (
+                "h2".to_owned(),
+                Torrent {
+                    progress: 0.5,
+                    ..Torrent::default()
+                },
+            ),
+        ]);
+        let done = p.take_finished(&torrents);
+        assert_eq!(done.iter().map(|(v, _)| *v).collect::<Vec<_>>(), [1]);
+        assert!(p.by_hash.contains_key("h2"));
+        assert_eq!(p.remove("h2"), Some(2));
+    }
+
+    #[test]
+    fn hostile_torrent_files_are_rejected() {
+        // deep nesting used to recurse once per level and overflow the stack
+        let mut deep = b"d4:info".to_vec();
+        deep.extend(std::iter::repeat_n(b'l', 1_000_000));
+        assert_eq!(super::torrent_info_hash(&deep), None);
+        let mut closed = b"d4:info".to_vec();
+        closed.extend(std::iter::repeat_n(b'l', 100_000));
+        closed.extend(std::iter::repeat_n(b'e', 100_000));
+        closed.push(b'e');
+        assert!(super::torrent_info_hash(&closed).is_some());
+        // a length that wraps around used to panic, or loop forever in release
+        for key in ["4:info", "1:x"] {
+            let mut wrap = format!("d{key}").into_bytes();
+            wrap.extend_from_slice(format!("{}:", usize::MAX - 8).as_bytes());
+            wrap.push(b'e');
+            assert_eq!(super::torrent_info_hash(&wrap), None);
+        }
+    }
+
     use serde_json::json;
 
     use super::*;

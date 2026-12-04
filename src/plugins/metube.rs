@@ -18,6 +18,7 @@ use url::Url;
 
 use crate::{
     command::{CommandSpec, Invocation, Param},
+    markdown::{code, escape},
     plugin::{Ctx, Plugin, Setup},
     services::Service,
 };
@@ -36,7 +37,7 @@ const REACT_ERR: &str = "❌";
 
 /// `[plugins.metube]`
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Format used for audio downloads when `!yt` gets no `format`.
     pub audio_format: String,
@@ -278,7 +279,7 @@ pub fn new_finished(history: &History, url: &str, seen: &HashSet<u64>) -> Option
 /// Accept only http(s) URLs with a host; returns the trimmed input.
 pub fn check_url(raw: &str) -> Result<String> {
     let raw = raw.trim();
-    let u = Url::parse(raw).map_err(|_| anyhow!("`{raw}` is not a URL"))?;
+    let u = Url::parse(raw).map_err(|_| anyhow!("{} is not a URL", code(raw)))?;
     if !matches!(u.scheme(), "http" | "https") || u.host().is_none() {
         bail!("only http(s) links can be sent to MeTube");
     }
@@ -323,10 +324,10 @@ async fn watch(ctx: Ctx, svc: Service, url: String, seen: HashSet<u64>, timeout:
             Ok(history) => {
                 if let Some(done) = new_finished(&history, &url, &seen) {
                     let text = if done.ok {
-                        format!("{REACT_OK} downloaded **{}**", done.title)
+                        format!("{REACT_OK} downloaded **{}**", escape(&done.title))
                     } else {
                         let msg = done.msg.as_deref().unwrap_or("no message from MeTube");
-                        format!("{REACT_ERR} failed: {}", truncate(msg))
+                        format!("{REACT_ERR} failed: {}", escape(&truncate(msg)))
                     };
                     say(&ctx, &text).await;
                     return;
@@ -335,7 +336,11 @@ async fn watch(ctx: Ctx, svc: Service, url: String, seen: HashSet<u64>, timeout:
             Err(e) => warn!("metube: polling history: {e:#}"),
         }
         if started.elapsed() >= timeout {
-            say(&ctx, &format!("gave up waiting for `{url}` to finish")).await;
+            say(
+                &ctx,
+                &format!("gave up waiting for {} to finish", code(&url)),
+            )
+            .await;
             return;
         }
     }
@@ -456,9 +461,9 @@ impl Plugin for Metube {
                 } else {
                     ""
                 };
-                let mut text = format!("queued {kind} download of `{url}`{chapters}");
+                let mut text = format!("queued {kind} download of {}{chapters}", code(&url));
                 if let Some(msg) = msg.filter(|m| !m.is_empty()) {
-                    text.push_str(&format!(" ({})", truncate(&msg)));
+                    text.push_str(&format!(" ({})", escape(&truncate(&msg))));
                 }
                 say(ctx, &text).await;
                 if self.cfg.notify_on_finish {
@@ -471,7 +476,11 @@ impl Plugin for Metube {
                 if let Err(e) = ctx.react(REACT_ERR).await {
                     warn!("metube: react failed: {e:#}");
                 }
-                say(ctx, &format!("{REACT_ERR} MeTube: {}", truncate(&msg))).await;
+                say(
+                    ctx,
+                    &format!("{REACT_ERR} MeTube: {}", escape(&truncate(&msg))),
+                )
+                .await;
             }
         }
         Ok(())
@@ -651,6 +660,8 @@ mod tests {
         let c: Config = toml::from_str("audio_format = \"opus\"\nfinish_timeout_mins = 5").unwrap();
         assert_eq!(c.audio_format, "opus");
         assert_eq!(c.finish_timeout_mins, 5);
+        // a misspelt key is an error, not silently ignored
+        assert!(toml::from_str::<Config>("format = \"opus\"").is_err());
     }
 
     /// Needs a MeTube on `METUBE_URL` (see dev/README.md): queues a real

@@ -9,6 +9,9 @@ anyhow = "1"
 async-trait = "0.1"
 base64 = "0.22"
 futures-util = "0.3"
+# only for AttachmentDecryptor, which matrix-sdk doesn't re-export; same
+# version as matrix-sdk's own, so nothing new gets built
+matrix-sdk-crypto = { version = "0.20", default-features = false }
 matrix-sdk = { version = "0.20", default-features = false, features = ["e2e-encryption", "automatic-room-key-forwarding", "bundled-sqlite", "rustls-aws-lc-rs", "markdown"] }
 rand = "0.9"
 ruma = { version = "0.18", features = ["unstable-msc3381"] }

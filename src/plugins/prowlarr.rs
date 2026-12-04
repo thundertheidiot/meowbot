@@ -22,7 +22,8 @@ use serde_json::{Value, json};
 use super::arr::{Api, human_size, offer, truncate};
 use crate::{
     command::{CommandSpec, Invocation, Param},
-    plugin::{Ctx, Plugin, Setup, escape_markdown},
+    markdown::{code, escape, link_url},
+    plugin::{Ctx, Plugin, Setup},
     polls::MAX_ANSWERS,
     services::Service,
 };
@@ -158,9 +159,9 @@ impl Prowlarr {
             .api
             .post("api/v1/search", &grab_body(r), "grabbing")
             .await?;
-        let title = match r.info_url.as_deref().filter(|u| u.starts_with("http")) {
-            Some(url) => format!("[**{}**]({url})", escape_markdown(&r.title)),
-            None => format!("**{}**", escape_markdown(&r.title)),
+        let title = match r.info_url.as_deref().and_then(link_url) {
+            Some(url) => format!("[**{}**]({url})", escape(&r.title)),
+            None => format!("**{}**", escape(&r.title)),
         };
         ctx.reply(format!("⬇️ sent {title} to the download client"))
             .await?;
@@ -232,7 +233,7 @@ impl Plugin for Prowlarr {
         let category = TYPES.iter().find(|(t, _)| *t == ty).and_then(|(_, c)| *c);
         let mut releases = self.search(&query, category).await?;
         if releases.is_empty() {
-            ctx.reply(format!("no releases found for `{query}`"))
+            ctx.reply(format!("no releases found for {}", code(&query)))
                 .await?;
             return Ok(());
         }
