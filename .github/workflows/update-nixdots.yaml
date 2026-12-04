@@ -15,4 +15,6 @@ jobs:
             -f flake-input=meowbot
 name: Update meowbot in nixdots
 "on":
-  push: {}
+  push:
+    branches:
+      - main

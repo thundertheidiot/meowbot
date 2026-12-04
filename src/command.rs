@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::markdown::code;
+
 /// Content of an MSC4391 `command_description` state event, keyed by
 /// [`state_key`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, EventContent)]
@@ -257,12 +259,30 @@ impl CommandSpec {
         self
     }
 
+    /// Whether text commands can give `p` as a plain word. Optional booleans
+    /// are `--flags`, and so are optional parameters of a command with a
+    /// tail: a word given to them would be the tail's first word, as in
+    /// `!grab the matrix` taking "the" for a `type`.
+    pub fn positional(&self, p: &Param) -> bool {
+        if p.optional && matches!(p.schema, Schema::Primitive(ParamType::Boolean)) {
+            return false;
+        }
+        match self.tail.as_deref() {
+            Some(tail) => tail == p.key || !p.optional,
+            None => true,
+        }
+    }
+
     /// `!name <required> [optional]`
     pub fn usage(&self, prefix: &str) -> String {
         let mut out = format!("{prefix}{}", self.name);
         for p in &self.params {
             let label = match (&p.schema, p.optional) {
                 (Schema::Primitive(ParamType::Boolean), true) => format!("[--{}]", p.key),
+                (Schema::Choice(c), true) if !self.positional(p) => {
+                    format!("[--{}={}]", p.key, c.join("|"))
+                }
+                (_, true) if !self.positional(p) => format!("[--{}=<{}>]", p.key, p.key),
                 (Schema::Array(_), false) => format!("<{}...>", p.key),
                 (Schema::Array(_), true) => format!("[{}...]", p.key),
                 (Schema::Choice(c), false) => format!("<{}>", c.join("|")),
@@ -357,9 +377,16 @@ pub enum ParseError {
     BadArgs { command: String, reason: String },
 }
 
+/// One word of a command line and the bytes `start..end` it came from.
+struct Word {
+    start: usize,
+    end: usize,
+    text: String,
+}
+
 /// Split a line into words, honouring "double quotes" (JSON style escapes)
-/// and 'single quotes'. Returns each word with its byte offset in `line`.
-fn words(line: &str) -> Vec<(usize, String)> {
+/// and 'single quotes'. Line breaks count as spaces.
+fn words(line: &str) -> Vec<Word> {
     let mut out = Vec::new();
     let mut chars = line.char_indices().peekable();
     while let Some(&(start, c)) = chars.peek() {
@@ -368,19 +395,23 @@ fn words(line: &str) -> Vec<(usize, String)> {
             continue;
         }
         let mut word = String::new();
-        while let Some(&(_, c)) = chars.peek() {
+        let mut end = start;
+        while let Some(&(i, c)) = chars.peek() {
             if c.is_whitespace() {
                 break;
             }
             chars.next();
+            end = i + c.len_utf8();
             if c == '"' || c == '\'' {
                 let quote = c;
-                while let Some((_, c)) = chars.next() {
+                while let Some((i, c)) = chars.next() {
+                    end = i + c.len_utf8();
                     if c == quote {
                         break;
                     }
                     if c == '\\' && quote == '"' {
-                        if let Some((_, escaped)) = chars.next() {
+                        if let Some((i, escaped)) = chars.next() {
+                            end = i + escaped.len_utf8();
                             word.push(match escaped {
                                 'n' => '\n',
                                 't' => '\t',
@@ -395,7 +426,36 @@ fn words(line: &str) -> Vec<(usize, String)> {
                 word.push(c);
             }
         }
-        out.push((start, word));
+        out.push(Word {
+            start,
+            end,
+            text: word,
+        });
+    }
+    out
+}
+
+/// `line[start..]` without the byte ranges in `cut`, which are sorted and
+/// lie after `start`; the pieces around a cut are joined by one space.
+fn without(line: &str, start: usize, cut: &[(usize, usize)]) -> String {
+    let mut out = String::new();
+    let mut from = start;
+    for &(s, e) in cut {
+        let piece = line[from..s].trim_end();
+        if !piece.is_empty() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(piece.trim_start_matches(char::is_whitespace));
+        }
+        from = e;
+    }
+    let piece = line[from..].trim();
+    if !piece.is_empty() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(piece);
     }
     out
 }
@@ -540,7 +600,7 @@ impl Commands {
             .filter(|p| !p.is_empty())
             .find_map(|p| body.strip_prefix(p.as_str()))
             .ok_or(ParseError::NotACommand)?;
-        // Only the first line names the command; the tail may span lines.
+        // The tail may span lines; everything else is split into words.
         let toks = words(rest);
         if toks.is_empty() {
             return Err(ParseError::NotACommand);
@@ -560,17 +620,19 @@ impl Commands {
                 let matches = n.len() <= toks.len()
                     && n.iter()
                         .zip(&toks)
-                        .all(|(a, (_, b))| a.eq_ignore_ascii_case(b));
+                        .all(|(a, b)| a.eq_ignore_ascii_case(&b.text));
                 matches.then_some((spec, n.len()))
             })
             .max_by_key(|&(_, len)| len)
-            .ok_or_else(|| ParseError::Unknown(toks[0].1.clone()))?;
+            .ok_or_else(|| ParseError::Unknown(toks[0].text.clone()))?;
 
         let mut args = BTreeMap::new();
-        let mut positional: Vec<(usize, String)> = Vec::new();
-        for (offset, word) in toks.into_iter().skip(used) {
+        let mut positional: Vec<Word> = Vec::new();
+        // where the flags were, so they can be cut out of the tail
+        let mut flag_spans: Vec<(usize, usize)> = Vec::new();
+        for word in toks.into_iter().skip(used) {
             // --flag, --flag=value, --no-flag for named/optional params
-            if let Some(name) = word.strip_prefix("--") {
+            if let Some(name) = word.text.strip_prefix("--") {
                 let (name, value) = match name.split_once('=') {
                     Some((n, v)) => (n, Some(v)),
                     None => (name, None),
@@ -593,16 +655,18 @@ impl Commands {
                                 .ok_or_else(|| bad(spec, format!("invalid value for `{key}`")))?;
                             let entry = args.entry(key.clone()).or_insert_with(|| json!([]));
                             entry.as_array_mut().expect("array").push(item);
+                            flag_spans.push((word.start, word.end));
                             continue;
                         }
                         _ => None,
                     };
                     let v = v.ok_or_else(|| bad(spec, format!("invalid value for `{key}`")))?;
                     args.insert(key, v);
+                    flag_spans.push((word.start, word.end));
                     continue;
                 }
             }
-            positional.push((offset, word));
+            positional.push(word);
         }
 
         // Hand positional words out to parameters not already set, in order.
@@ -610,7 +674,7 @@ impl Commands {
             .params
             .iter()
             .filter(|p| !args.contains_key(&p.key))
-            .filter(|p| !matches!(p.schema, Schema::Primitive(ParamType::Boolean)) || !p.optional)
+            .filter(|p| spec.positional(p))
             .collect();
         let mut words_iter = positional.into_iter().peekable();
         for (i, p) in pending.iter().enumerate() {
@@ -618,8 +682,14 @@ impl Commands {
                 break;
             }
             if spec.tail.as_deref() == Some(p.key.as_str()) {
-                let (offset, _) = words_iter.next().expect("peeked");
-                args.insert(p.key.clone(), json!(rest[offset..].trim()));
+                // the rest of the line as written, minus any flags in it
+                let first = words_iter.next().expect("peeked");
+                let cut: Vec<_> = flag_spans
+                    .iter()
+                    .copied()
+                    .filter(|&(s, _)| s > first.start)
+                    .collect();
+                args.insert(p.key.clone(), json!(without(rest, first.start, &cut)));
                 words_iter = Vec::new().into_iter().peekable();
                 break;
             }
@@ -632,20 +702,21 @@ impl Commands {
                     let leftover = all.split_off(take);
                     let items = all
                         .iter()
-                        .map(|(_, w)| coerce_text(*t, w))
+                        .map(|w| coerce_text(*t, &w.text))
                         .collect::<Option<Vec<_>>>()
                         .ok_or_else(|| bad(spec, format!("invalid value for `{}`", p.key)))?;
                     args.insert(p.key.clone(), Value::Array(items));
                     words_iter = leftover.into_iter().peekable();
                 }
                 Schema::Primitive(t) => {
-                    let (_, w) = words_iter.next().expect("peeked");
-                    let v = coerce_text(*t, &w)
-                        .ok_or_else(|| bad(spec, format!("`{w}` is not a valid {}", t.as_str())))?;
+                    let w = words_iter.next().expect("peeked").text;
+                    let v = coerce_text(*t, &w).ok_or_else(|| {
+                        bad(spec, format!("{} is not a valid {}", code(&w), t.as_str()))
+                    })?;
                     args.insert(p.key.clone(), v);
                 }
                 Schema::Choice(c) => {
-                    let (_, w) = words_iter.next().expect("peeked");
+                    let w = words_iter.next().expect("peeked").text;
                     let v = check_choice(c, &w).ok_or_else(|| {
                         bad(spec, format!("`{}` must be one of {}", p.key, c.join(", ")))
                     })?;
@@ -653,8 +724,11 @@ impl Commands {
                 }
             }
         }
-        if let Some((_, extra)) = words_iter.next() {
-            return Err(bad(spec, format!("unexpected argument `{extra}`")));
+        if let Some(extra) = words_iter.next() {
+            return Err(bad(
+                spec,
+                format!("unexpected argument {}", code(&extra.text)),
+            ));
         }
 
         Ok(Invocation {
@@ -754,6 +828,79 @@ mod tests {
             c.parse_text("!yt u mp3 extra", &p()),
             Err(ParseError::BadArgs { .. })
         ));
+    }
+
+    #[test]
+    fn flags_are_cut_out_of_the_tail() {
+        let c = Commands::new(vec![
+            CommandSpec::new("series", "Add a series")
+                .param(Param::boolean("anime", "Anime"))
+                .tail(Param::string("query", "Title")),
+            CommandSpec::new("torrent", "Add a torrent")
+                .tail(Param::string("link", "Link").optional())
+                .param(Param::string("category", "Category").optional()),
+        ]);
+        let inv = c.parse_text("!series the office --anime", &p()).unwrap();
+        assert!(inv.args.bool("anime"));
+        assert_eq!(inv.args.str("query"), Some("the office"));
+        let inv = c.parse_text("!series the --anime office", &p()).unwrap();
+        assert_eq!(inv.args.str("query"), Some("the office"));
+        // unknown --words stay part of the tail
+        let inv = c.parse_text("!series --anime x --y z", &p()).unwrap();
+        assert_eq!(inv.args.str("query"), Some("x --y z"));
+        let inv = c
+            .parse_text(
+                "!torrent magnet:?xt=urn:btih:abc&dn=x --category=radarr",
+                &p(),
+            )
+            .unwrap();
+        assert_eq!(inv.args.str("link"), Some("magnet:?xt=urn:btih:abc&dn=x"));
+        assert_eq!(inv.args.str("category"), Some("radarr"));
+    }
+
+    #[test]
+    fn optional_params_before_a_tail_are_flags() {
+        let types = ["any", "movies", "tv"];
+        let c = Commands::new(vec![
+            CommandSpec::new("grab", "Search")
+                .param(Param::choice("type", &types, "Type").default("any"))
+                .tail(Param::string("query", "Query")),
+        ]);
+        let inv = c.parse_text("!grab the matrix", &p()).unwrap();
+        assert_eq!(inv.args.str("type"), Some("any"));
+        assert_eq!(inv.args.str("query"), Some("the matrix"));
+        let inv = c.parse_text("!grab tv series finale", &p()).unwrap();
+        assert_eq!(inv.args.str("type"), Some("any"));
+        assert_eq!(inv.args.str("query"), Some("tv series finale"));
+        let inv = c
+            .parse_text("!grab --type=movies the matrix", &p())
+            .unwrap();
+        assert_eq!(inv.args.str("type"), Some("movies"));
+        assert_eq!(inv.args.str("query"), Some("the matrix"));
+        assert_eq!(
+            c.get("grab").unwrap().usage("!"),
+            "!grab [--type=any|movies|tv] <query>"
+        );
+        // without a tail an optional choice is still positional
+        assert_eq!(
+            registry().get("yt").unwrap().usage("!"),
+            "!yt <url> [mp3|opus] [--video]"
+        );
+    }
+
+    #[test]
+    fn quoted_words_keep_their_span() {
+        let c = registry();
+        let inv = c.parse_text(r#"!say "a b" --x"#, &p()).unwrap();
+        assert_eq!(inv.args.str("text"), Some(r#""a b" --x"#));
+        let err = c.parse_text("!yt u mp3 `x`", &p()).unwrap_err();
+        assert_eq!(
+            err,
+            ParseError::BadArgs {
+                command: "yt".into(),
+                reason: "unexpected argument `` `x` ``".into()
+            }
+        );
     }
 
     #[test]

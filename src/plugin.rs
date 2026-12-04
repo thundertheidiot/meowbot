@@ -58,21 +58,6 @@ pub trait Plugin: Send + Sync + 'static {
     }
 }
 
-/// Escape text so markdown shows it as is (torrent names love `_` and `*`).
-pub fn escape_markdown(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if matches!(
-            c,
-            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '#' | '|' | '~'
-        ) {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
-}
-
 /// What a plugin's loader gets to build itself from.
 pub struct Setup<'a> {
     pub name: &'a str,

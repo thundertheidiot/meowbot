@@ -33,6 +33,7 @@ use crate::{
         Invocation, InvocationBlock, ParseError, Source,
     },
     config::{Config, matches_list},
+    markdown::code,
     plugin::{Ctx, Plugin, Setup},
     polls::Polls,
     services::Services,
@@ -63,7 +64,15 @@ pub fn file_caption(file: &FileMessageEventContent) -> Option<&str> {
 #[derive(Default)]
 struct Backoff(u32);
 
+/// A sync that ran this long before failing was healthy, so the next
+/// failure starts the backoff over.
+const HEALTHY_SYNC: Duration = Duration::from_secs(300);
+
 impl Backoff {
+    fn reset(&mut self) {
+        self.0 = 0;
+    }
+
     async fn wait(&mut self, e: matrix_sdk::Error) -> Result<()> {
         use matrix_sdk::ruma::api::error::ErrorKind;
         if let Some(ErrorKind::UnknownToken(_)) = e.client_api_error_kind() {
@@ -280,7 +289,13 @@ impl Bot {
         // events we already handled.
         let mut backoff = Backoff::default();
         loop {
+            let started = tokio::time::Instant::now();
             if let Err(e) = client.sync(SyncSettings::default()).await {
+                // `sync` only returns on failure; a long run before it means
+                // this is a new outage, not the same one going on
+                if started.elapsed() >= HEALTHY_SYNC {
+                    backoff.reset();
+                }
                 backoff.wait(e).await?;
             }
         }
@@ -379,7 +394,7 @@ impl Bot {
                 // Text commands may belong to another bot sharing the prefix;
                 // only complain when the client addressed us explicitly.
                 if structured {
-                    let _ = ctx.reply(format!("unknown command `{name}`")).await;
+                    let _ = ctx.reply(format!("unknown command {}", code(&name))).await;
                 }
                 debug!(%name, "unknown command");
             }
@@ -389,7 +404,9 @@ impl Bot {
                     .get(&command)
                     .map(|s| s.usage(self.prefix()))
                     .unwrap_or_default();
-                let _ = ctx.reply(format!("{reason}\n\nusage: `{usage}`")).await;
+                let _ = ctx
+                    .reply(format!("{reason}\n\nusage: {}", code(&usage)))
+                    .await;
             }
         }
     }
