@@ -18,3 +18,19 @@ timeout_secs = 30
 audio_format = "mp3"
 notify_on_finish = true
 finish_timeout_mins = 10
+
+# Radarr at a local test instance, see dev/README.md (Radarr section)
+[services.radarr]
+url = "http://127.0.0.1:7878"
+header_files = { "X-Api-Key" = "dev/data/radarr/api-key" }
+
+[plugins.radarr]
+poll_timeout_mins = 5
+
+# Sonarr at a local test instance, see dev/README.md (Radarr and Sonarr section)
+[services.sonarr]
+url = "http://127.0.0.1:8989"
+header_files = { "X-Api-Key" = "dev/data/sonarr/api-key" }
+
+[plugins.sonarr]
+poll_timeout_mins = 5

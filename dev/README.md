@@ -56,3 +56,44 @@ Live integration test (ignored by default, downloads a short video):
     METUBE_URL=http://127.0.0.1:8081 nix develop -c cargo test live_add -- --ignored --nocapture
 
 `dev/meowbot.toml` already has `[services.metube]` pointing there.
+
+## Radarr (`!movie`) and Sonarr (`!series`)
+
+A throwaway Radarr on 127.0.0.1:7878, with the same `External` auth as the
+real one (the API still needs the key):
+
+    mkdir -p dev/data/radarr/state /tmp/radarr-movies
+    head -c16 /dev/urandom | xxd -p > dev/data/radarr/api-key
+    cat > dev/data/radarr/state/config.xml <<EOF
+    <Config><BindAddress>127.0.0.1</BindAddress><Port>7878</Port>
+    <ApiKey>$(cat dev/data/radarr/api-key)</ApiKey>
+    <AuthenticationMethod>External</AuthenticationMethod><LaunchBrowser>False</LaunchBrowser></Config>
+    EOF
+    nix shell nixpkgs#radarr -c Radarr -nobrowser -data=dev/data/radarr/state
+    curl -H "X-Api-Key: $(cat dev/data/radarr/api-key)" -d '{"path":"/tmp/radarr-movies"}' \
+      http://127.0.0.1:7878/api/v3/rootfolder
+
+`dev/meowbot.toml` reads the key from `dev/data/radarr/api-key`, so the bot
+won't start without it; drop `[services.radarr]` there if you don't need it.
+Live test (adds The Matrix without searching):
+
+    RADARR_URL=http://127.0.0.1:7878 RADARR_API_KEY=$(cat dev/data/radarr/api-key) \
+      nix develop -c cargo test radarr::tests::live_add -- --ignored --nocapture
+
+Sonarr works the same way: use `dev/data/sonarr`, port 8989, `nix shell
+nixpkgs#sonarr -c Sonarr ...`, a root folder like `/tmp/sonarr-series`, and
+`SONARR_URL`/`SONARR_API_KEY` with `cargo test sonarr::tests::live_add`.
+
+## qBittorrent (finished torrent notices, `!downloads`)
+
+    nix shell nixpkgs#qbittorrent-nox -c qbittorrent-nox --profile=dev/data/qbittorrent \
+      --webui-port=8090 --confirm-legal-notice
+
+It prints a temporary admin password; put it in `dev/data/qbittorrent/password`
+and add `[services.qbittorrent]` (`url = "http://127.0.0.1:8090"`) and
+`[plugins.qbittorrent]` (`notify_rooms`, `username = "admin"`, `password_file`)
+to a copy of `dev/meowbot.toml`. To see a notice without downloading anything,
+make a torrent of a local file (`nix shell nixpkgs#mktorrent -c mktorrent -p`),
+add it with a save path that lacks the file, copy the file there and recheck.
+Login test: `QBIT_URL=http://127.0.0.1:8090 QBIT_USER=admin QBIT_PASSWORD=...
+cargo test live_login -- --ignored`.

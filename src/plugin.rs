@@ -15,7 +15,10 @@ use matrix_sdk::{
         events::{
             reaction::ReactionEventContent,
             relation::Annotation,
-            room::message::{AddMentions, ForwardThread, ReplyMetadata, RoomMessageEventContent},
+            room::message::{
+                AddMentions, FileMessageEventContent, ForwardThread, ReplyMetadata,
+                RoomMessageEventContent,
+            },
         },
     },
 };
@@ -55,6 +58,21 @@ pub trait Plugin: Send + Sync + 'static {
     }
 }
 
+/// Escape text so markdown shows it as is (torrent names love `_` and `*`).
+pub fn escape_markdown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(
+            c,
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '#' | '|' | '~'
+        ) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// What a plugin's loader gets to build itself from.
 pub struct Setup<'a> {
     pub name: &'a str,
@@ -85,8 +103,10 @@ pub struct Ctx {
     pub room: Room,
     pub sender: OwnedUserId,
     pub event_id: OwnedEventId,
-    /// Plain text body of the message.
+    /// Plain text body of the message (the caption, for a file).
     pub body: String,
+    /// The file, when the command came as the caption of an upload (MSC2530).
+    pub file: Option<FileMessageEventContent>,
 }
 
 impl Ctx {

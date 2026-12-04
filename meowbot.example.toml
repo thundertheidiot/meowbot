@@ -44,3 +44,70 @@ timeout_secs = 30
 audio_format = "mp3"        # auto|m4a|mp3|opus|wav|flac, used when `!yt` has no format
 notify_on_finish = true     # reply in the thread when the download finishes
 finish_timeout_mins = 60    # stop watching after this long
+
+# Radarr for the `!movie` command, see src/plugins/radarr.rs and arr.rs. The
+# results come as a poll; the movie the sender picks is added and searched for
+[services.radarr]
+url = "https://radarr.nya.meowcloud.net"
+header_files = { "X-Api-Key" = "/run/secrets/radarr_api_key" }
+
+[plugins.radarr]
+# quality_profile = "HD-1080p"   # default: the first profile
+# root_folder = "/media/movies"  # default: the one with most free space
+minimum_availability = "released"  # announced|inCinemas|released
+pick_release = true         # after adding, search and pick the release in a poll
+release_timeout_secs = 120  # that search asks every indexer
+search_on_add = true        # automatic search after adding, when pick_release is off
+max_results = 10            # results in the poll, 1-19
+poll_timeout_mins = 30      # close the poll unanswered after this long
+admin_only = false          # only admins may add movies
+lookup_timeout_secs = 60    # searches go via Radarr's metadata server, which can be slow
+
+# Sonarr (v4 or v5) for `!series [--anime] <title>`, same flow as Radarr
+[services.sonarr]
+url = "https://sonarr.nya.meowcloud.net"
+header_files = { "X-Api-Key" = "/run/secrets/sonarr_api_key" }
+
+[plugins.sonarr]
+# quality_profile = "HD-1080p"            # default: the first profile
+# root_folder = "/media/series"           # default: the one with most free space
+# anime_root_folder = "/media/anime"      # used for `--anime`, else root_folder rules
+monitor = "all"             # all|future|missing|existing|recent|pilot|firstSeason|lastSeason|none
+season_folder = true
+pick_release = true         # after adding, pick a season, then its release, in polls
+release_timeout_secs = 120
+search_on_add = true        # automatic search for missing episodes, when pick_release is off
+max_results = 10
+poll_timeout_mins = 30
+admin_only = false
+lookup_timeout_secs = 60
+
+# Prowlarr for `!grab [--type=movies|tv|anime|music|books|software] <query>`:
+# searches every indexer, posts the best releases as a poll and sends the
+# picked one to Prowlarr's download client
+[services.prowlarr]
+url = "https://prowlarr.nya.meowcloud.net"
+header_files = { "X-Api-Key" = "/run/secrets/prowlarr_api_key" }
+
+[plugins.prowlarr]
+max_results = 10            # releases in the poll, most seeders first
+poll_timeout_mins = 15      # at most 30, Prowlarr forgets search results after that
+admin_only = false
+search_timeout_secs = 90    # slow indexers hold searches up
+
+# qBittorrent: announces finished torrents, `!downloads` lists active ones, and
+# `!torrent` adds a magnet link or a .torrent (uploaded with `!torrent` as its
+# caption, or replied to) and replies in that thread when it finishes.
+# Through the reverse proxy (whitelisted in AuthSubnetWhitelist) no login is needed
+[services.qbittorrent]
+url = "https://torrent.nya.meowcloud.net"
+
+[plugins.qbittorrent]
+# rooms told when a torrent finishes: ids as the client shows them (v12 rooms
+# are just "!abc", older ones "!abc:server") or aliases ("#media:meowcloud.net")
+notify_rooms = ["!g86gyxkyU1Lu7Lm8bvWS4J5wgEQAtB6CMwl_wolIrx0"]
+categories = []             # only these categories, e.g. ["radarr", "tv-sonarr"]; empty = all
+poll_interval_secs = 30
+# username = "admin"                        # only when the bot isn't whitelisted
+# password_file = "/run/secrets/qbittorrent_password"
+admin_only = false

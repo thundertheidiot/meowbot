@@ -30,8 +30,21 @@ A pluggable Matrix bot in Rust (matrix-sdk 0.20).
 - **Local services.** `[services.<name>]` tables declare HTTP services, with
   optional headers, secret files or basic auth. Plugins get a ready
   `reqwest` client for each one.
-- **Plugins:** `help`, `ping`/`echo`, and `metube` (`!yt <url>` queues an
-  audio download on MeTube).
+- **Polls as a selection interface.** `bot.polls().ask(...)` posts an
+  MSC3381 poll and resolves to the first valid answer (optionally only the
+  asker's), ending the poll; unanswered polls can expire.
+- **Plugins:** `help`, `ping`/`echo`, `poll` (a demo poll), `metube`
+  (`!yt <url>` queues an audio download on MeTube) `radarr`
+  (`!movie <title>`) and `sonarr` (`!series [--anime] <title>`), which search,
+  post the results as a poll and add the pick, then let you pick the release
+  (and season) to grab from an interactive search, and `prowlarr` (`!grab <query>`),
+  which searches the indexers and sends the picked release to the download
+  client. The *arr plugins share `src/plugins/arr.rs`. `qbittorrent` announces
+  finished torrents in chosen rooms, lists active ones with `!downloads`, and
+  adds torrents with `!torrent <magnet>` or a .torrent uploaded with `!torrent`
+  as its caption, replying when that one finishes.
+- **Commands in file captions.** A file whose caption (MSC2530) is a command
+  runs it, and the plugin gets the file (`ctx.file`).
 
 ## Running
 
