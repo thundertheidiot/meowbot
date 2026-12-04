@@ -29,17 +29,15 @@ Room ids: `dev/data/room_id` (encrypted), `dev/data/plain_room_id` (plain).
 
 1. Auto join: invites sent before the bot existed. Expect `joined room=...` for
    both rooms after `ready`.
-2. `state ROOM_ID`: one event per command (help, ping, echo, and yt when metube
-   is enabled), with state keys that are base64 of sha256(command + mxid).
+2. `state ROOM_ID`: one event per command (help, plus those of the configured
+   plugins), with state keys that are base64 of sha256(command + mxid).
 3. Plain room:
-   - `!ping` -> `pong`
-   - `/echo hello world` -> `hello world`
    - `!help` -> command list
+   - `/help help` -> the description and usage of `help`
    - `!nope` -> no reply
-   - `!echo` -> `missing text` plus usage
-4. Encrypted room: `!ping` -> `pong`, so the bot decrypts and replies encrypted.
+4. Encrypted room: `!help` -> command list, so the bot decrypts and replies encrypted.
 5. Structured invocation (`org.matrix.msc4391.command` block):
-   - body `/echo hi`, `m.mentions` naming the bot -> reply `structured hi`
+   - body `/help help`, `m.mentions` naming the bot -> the description of `help`
    - same block, `m.mentions` naming another user -> no reply
 6. Restart: log `restoring session` with the same device id, no new login. The
    files `dev/data/bot/store-passphrase` and `dev/data/bot/recovery-key` must
@@ -47,14 +45,12 @@ Room ids: `dev/data/room_id` (encrypted), `dev/data/plain_room_id` (plain).
 
 ## Commands run
 
-    $T send $PLAIN '!ping'
-    $T send $PLAIN '/echo hello world'
     $T send $PLAIN '!help'
+    $T send $PLAIN '/help help'
     $T send $PLAIN '!nope'
-    $T send $PLAIN '!echo'
-    $T send $ENC '!ping'
-    $T send $PLAIN '/echo hi' '{"org.matrix.msc4391.command":{"command":"echo","arguments":{"text":"structured hi"}},"m.mentions":{"user_ids":["@meowbot:localhost"]}}'
-    $T send $PLAIN '/echo hi' '{"org.matrix.msc4391.command":{"command":"echo","arguments":{"text":"should not reply"}},"m.mentions":{"user_ids":["@admin:localhost"]}}'
+    $T send $ENC '!help'
+    $T send $PLAIN '/help help' '{"org.matrix.msc4391.command":{"command":"help","arguments":{"command":"help"}},"m.mentions":{"user_ids":["@meowbot:localhost"]}}'
+    $T send $PLAIN '/help help' '{"org.matrix.msc4391.command":{"command":"help","arguments":{"command":"help"}},"m.mentions":{"user_ids":["@admin:localhost"]}}'
 
 ## Known noise
 
@@ -70,7 +66,7 @@ Room ids: `dev/data/room_id` (encrypted), `dev/data/plain_room_id` (plain).
 
 With the bot running, stop the server. The bot logs
 `sync failed, retrying in 2s`, then 4s, 8s, 16s, and keeps running. Restart the
-server, then send `!ping`. The bot should log exactly one `command` line for it,
+server, then send `!help`. The bot should log exactly one `command` line for it,
 and no replays of older commands. Check with:
 
     grep -c 'meowbot::bot: command' <bot log>
@@ -124,5 +120,5 @@ The encrypted round trip works: `MEOWBOT_USER=@meowtoken:localhost` makes
 `examples/tester.rs` print replies from the token bot (it defaults to
 `@meowbot:localhost`):
 
-    MEOWBOT_USER=@meowtoken:localhost nix develop -c cargo run -q --example tester -- send "$(cat dev/data/room_id)" '!ping'
-    # reply ... from @meowtoken:localhost: pong
+    MEOWBOT_USER=@meowtoken:localhost nix develop -c cargo run -q --example tester -- send "$(cat dev/data/room_id)" '!help'
+    # reply ... from @meowtoken:localhost: the command list
