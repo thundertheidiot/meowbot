@@ -39,29 +39,35 @@ impl Plugin for Help {
                 ctx.reply(format!("no command `{name}`")).await?;
                 return Ok(());
             };
-            let mut out = format!("`{}`\n\n{}", spec.usage(prefix), spec.description);
-            if !spec.aliases.is_empty() {
-                out.push_str(&format!("\n\naliases: {}", spec.aliases.join(", ")));
-            }
-            for p in &spec.params {
-                let opt = if p.optional { " (optional)" } else { "" };
-                out.push_str(&format!("\n- `{}`{opt}: {}", p.key, p.description));
-            }
-            ctx.reply(out).await?;
+            let aliases = if spec.aliases.is_empty() {
+                String::new()
+            } else {
+                format!("\n\naliases: {}", spec.aliases.join(", "))
+            };
+            let params: String = spec
+                .params
+                .iter()
+                .map(|p| {
+                    let opt = if p.optional { " (optional)" } else { "" };
+                    format!("\n- `{}`{opt}: {}", p.key, p.description)
+                })
+                .collect();
+            let usage = spec.usage(prefix);
+            ctx.reply(format!(
+                "`{usage}`\n\n{}{aliases}{params}",
+                spec.description
+            ))
+            .await?;
             return Ok(());
         }
-        let mut out = String::from("**commands**\n");
-        for spec in bot.commands().specs() {
-            if spec.admin_only && !admin {
-                continue;
-            }
-            out.push_str(&format!(
-                "\n- `{}`: {}",
-                spec.usage(prefix),
-                spec.description
-            ));
-        }
-        ctx.reply(out).await?;
+        let list: String = bot
+            .commands()
+            .specs()
+            .iter()
+            .filter(|spec| admin || !spec.admin_only)
+            .map(|spec| format!("\n- `{}`: {}", spec.usage(prefix), spec.description))
+            .collect();
+        ctx.reply(format!("**commands**\n{list}")).await?;
         Ok(())
     }
 }

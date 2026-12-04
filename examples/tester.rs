@@ -17,11 +17,15 @@ use matrix_sdk::{
     ruma::{
         OwnedRoomId,
         api::client::state::get_state_events,
-        events::room::message::{MessageType, OriginalSyncRoomMessageEvent},
+        events::{
+            OriginalStateEvent, StaticEventContent,
+            room::message::{MessageType, OriginalSyncRoomMessageEvent},
+        },
     },
 };
+use meowbot::command::CommandDescriptionEventContent;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 const HOMESERVER: &str = "http://127.0.0.1:6167";
 const USER: &str = "tester";
@@ -31,7 +35,6 @@ fn bot_user() -> String {
     std::env::var("MEOWBOT_USER").unwrap_or_else(|_| "@meowbot:localhost".to_owned())
 }
 const LISTEN_SECS: u64 = 30;
-const DESCRIPTION_EVENT: &str = "org.matrix.msc4391.command_description";
 
 #[derive(Serialize, Deserialize)]
 struct SavedSession {
@@ -100,13 +103,14 @@ fn parse_room(arg: Option<&String>) -> Result<OwnedRoomId> {
 async fn send(client: &Client, args: &[String]) -> Result<()> {
     let room_id = parse_room(args.first())?;
     let text = args.get(1).context("missing text")?;
-    let mut content = json!({ "msgtype": "m.text", "body": text });
+    let mut content = Map::from_iter([
+        ("msgtype".to_owned(), Value::from("m.text")),
+        ("body".to_owned(), Value::from(text.as_str())),
+    ]);
     if let Some(extra) = args.get(2).filter(|s| !s.is_empty()) {
-        let extra: Value = serde_json::from_str(extra).context("extra_json is not JSON")?;
-        let Value::Object(extra): Value = extra else {
-            bail!("extra_json must be a JSON object");
-        };
-        merge(&mut content, extra);
+        let extra: Map<String, Value> =
+            serde_json::from_str(extra).context("extra_json must be a JSON object")?;
+        content.extend(extra);
     }
 
     // sync first: a fresh tester store (after dev/reset.sh) doesn't know its rooms yet
@@ -133,7 +137,9 @@ async fn send(client: &Client, args: &[String]) -> Result<()> {
         }
     });
 
-    let sent = room.send_raw("m.room.message", content).await?;
+    let sent = room
+        .send_raw("m.room.message", Value::Object(content))
+        .await?;
     println!("sent {}", sent.response.event_id);
 
     // Sync until the listen window ends; Elapsed means the window is over.
@@ -151,36 +157,41 @@ async fn send(client: &Client, args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn merge(content: &mut Value, extra: Map<String, Value>) {
-    if let Value::Object(map) = content {
-        for (k, v) in extra {
-            map.insert(k, v);
-        }
-    }
-}
-
 async fn state(client: &Client, args: &[String]) -> Result<()> {
     let room_id = parse_room(args.first())?;
     client.sync_once(SyncSettings::default()).await?;
-    let events = client
+    // from the server, not the local store, so this shows what clients see
+    let events: Vec<_> = client
         .send(get_state_events::v3::Request::new(room_id))
         .await?
-        .room_state;
-    let mut n = 0;
-    for raw in events {
-        let ev: Value = serde_json::from_str(raw.json().get())?;
-        if ev["type"] != DESCRIPTION_EVENT {
-            continue;
-        }
-        n += 1;
+        .room_state
+        .into_iter()
+        .filter(|raw| {
+            raw.get_field::<String>("type").ok().flatten().as_deref()
+                == Some(CommandDescriptionEventContent::TYPE)
+        })
+        .collect();
+    let total = events.len();
+    let descriptions: Vec<_> = events
+        .iter()
+        .filter_map(|raw| {
+            raw.deserialize_as_unchecked::<OriginalStateEvent<CommandDescriptionEventContent>>()
+                .ok()
+        })
+        .collect();
+    for ev in &descriptions {
         println!(
             "state_key={} sender={} content={}",
-            ev["state_key"].as_str().unwrap_or("?"),
-            ev["sender"].as_str().unwrap_or("?"),
-            ev["content"]
+            ev.state_key,
+            ev.sender,
+            serde_json::to_string(&ev.content)?
         );
     }
-    println!("{n} command_description events");
+    println!(
+        "{} command_description events, {} blank",
+        descriptions.len(),
+        total - descriptions.len()
+    );
     Ok(())
 }
 

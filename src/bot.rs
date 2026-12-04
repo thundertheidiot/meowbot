@@ -8,12 +8,12 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use matrix_sdk::{
     Client, Room, RoomState,
     config::SyncSettings,
-    deserialized_responses::SyncOrStrippedState,
     event_handler::RawEvent,
     ruma::{
         OwnedUserId, UserId,
+        api::client::state::get_state_events,
         events::{
-            SyncStateEvent,
+            OriginalStateEvent, StaticEventContent,
             room::{
                 member::{MembershipState, StrippedRoomMemberEvent, SyncRoomMemberEvent},
                 message::{MessageType, OriginalSyncRoomMessageEvent, Relation},
@@ -21,16 +21,32 @@ use matrix_sdk::{
         },
     },
 };
-use serde_json::Value;
+use serde::Deserialize;
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    command::{self, CommandDescriptionEventContent, Commands, Invocation, ParseError, Source},
+    command::{
+        self, BlankCommandDescriptionEventContent, CommandDescriptionEventContent, Commands,
+        Invocation, InvocationBlock, ParseError, Source,
+    },
     config::{Config, matches_list},
     plugin::{Ctx, Plugin, Setup},
     services::Services,
     session::{self, Paths},
 };
+
+/// The part of a message event that `OriginalSyncRoomMessageEvent` drops:
+/// the MSC4391 structured invocation.
+#[derive(Deserialize)]
+struct StructuredMessage {
+    content: StructuredContent,
+}
+
+#[derive(Deserialize)]
+struct StructuredContent {
+    #[serde(rename = "org.matrix.msc4391.command")]
+    command: Option<InvocationBlock>,
+}
 
 /// Retry delay for sync failures; gives up only when the session is gone.
 #[derive(Default)]
@@ -284,13 +300,15 @@ impl Bot {
             return;
         }
 
-        let raw: Value = serde_json::from_str(raw.get()).unwrap_or_default();
-        let content = &raw["content"];
-        let parsed = match content.get(command::INVOCATION_FIELD) {
+        let block = serde_json::from_str::<StructuredMessage>(raw.get())
+            .ok()
+            .and_then(|m| m.content.command);
+        let structured = block.is_some();
+        let parsed = match &block {
             Some(block) => {
                 // a structured command addressed to another bot
-                let mentions = content["m.mentions"]["user_ids"].as_array();
-                if mentions.is_some_and(|m| !m.iter().any(|u| u == self.user_id().as_str())) {
+                let mentions = ev.content.mentions.as_ref();
+                if mentions.is_some_and(|m| !m.user_ids.contains(self.user_id())) {
                     return;
                 }
                 self.commands().parse_structured(block)
@@ -322,7 +340,7 @@ impl Bot {
             Err(ParseError::Unknown(name)) => {
                 // Text commands may belong to another bot sharing the prefix;
                 // only complain when the client addressed us explicitly.
-                if content.get(command::INVOCATION_FIELD).is_some() {
+                if structured {
                     let _ = ctx.reply(format!("unknown command `{name}`")).await;
                 }
                 debug!(%name, "unknown command");
@@ -377,16 +395,26 @@ impl Bot {
 
     async fn try_advertise(&self, room: &Room) -> Result<()> {
         let me = self.user_id();
-        let existing: HashMap<String, CommandDescriptionEventContent> = room
-            .get_state_events_static::<CommandDescriptionEventContent>()
+        // Ask the server: the local store can miss our own recent state
+        // changes (seen after a quick restart), and then nothing would fix them.
+        let existing: HashMap<String, CommandDescriptionEventContent> = self
+            .client()
+            .send(get_state_events::v3::Request::new(
+                room.room_id().to_owned(),
+            ))
             .await?
+            .room_state
             .into_iter()
-            .filter_map(|raw| match raw.deserialize().ok()? {
-                SyncOrStrippedState::Sync(SyncStateEvent::Original(ev)) if ev.sender == me => {
-                    Some((ev.state_key, ev.content))
-                }
-                _ => None,
+            .filter(|raw| {
+                raw.get_field::<String>("type").ok().flatten().as_deref()
+                    == Some(CommandDescriptionEventContent::TYPE)
             })
+            .filter_map(|raw| {
+                raw.deserialize_as_unchecked::<OriginalStateEvent<CommandDescriptionEventContent>>()
+                    .ok()
+            })
+            .filter(|ev| ev.sender == me)
+            .map(|ev| (ev.state_key, ev.content))
             .collect();
 
         let wanted: HashMap<String, CommandDescriptionEventContent> = self
@@ -399,24 +427,29 @@ impl Bot {
             })
             .collect();
 
-        // Changed or new descriptions, then blanks for commands that went away.
+        // Changed or new descriptions, then blanks (`None`) for commands that
+        // went away. Already blanked ones don't parse, so they aren't in `existing`.
         let updates = wanted
             .iter()
             .filter(|(key, content)| existing.get(*key) != Some(content))
-            .map(|(key, content)| (key.clone(), content.clone()))
+            .map(|(key, content)| (key.clone(), Some(content.clone())))
             .chain(
                 existing
-                    .iter()
-                    .filter(|(key, content)| {
-                        !content.fields.is_empty() && !wanted.contains_key(*key)
-                    })
-                    .map(|(key, _)| (key.clone(), CommandDescriptionEventContent::default())),
+                    .keys()
+                    .filter(|key| !wanted.contains_key(*key))
+                    .map(|key| (key.clone(), None)),
             );
 
         let changed = stream::iter(updates)
-            .then(
-                |(key, content)| async move { room.send_state_event_for_key(&key, content).await },
-            )
+            .then(|(key, content)| async move {
+                match content {
+                    Some(content) => room.send_state_event_for_key(&key, content).await,
+                    None => {
+                        room.send_state_event_for_key(&key, BlankCommandDescriptionEventContent {})
+                            .await
+                    }
+                }
+            })
             .try_collect::<Vec<_>>()
             .await?
             .len();

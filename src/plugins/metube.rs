@@ -11,8 +11,7 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use tracing::warn;
 use url::Url;
@@ -67,16 +66,53 @@ pub struct Request {
     pub chapters: bool,
 }
 
-/// Build the JSON body of `POST /add`.
-pub fn build_add_body(req: &Request) -> Value {
-    json!({
-        "url": req.url,
-        "download_type": if req.audio { "audio" } else { "video" },
-        "quality": "best",
-        "format": if req.audio { req.format.as_str() } else { "any" },
-        "auto_start": true,
-        "split_by_chapters": req.chapters,
-    })
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DownloadType {
+    Audio,
+    Video,
+}
+
+/// The JSON body of `POST /add`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AddBody<'a> {
+    pub url: &'a str,
+    pub download_type: DownloadType,
+    pub quality: &'static str,
+    pub format: &'a str,
+    pub auto_start: bool,
+    pub split_by_chapters: bool,
+}
+
+impl<'a> From<&'a Request> for AddBody<'a> {
+    fn from(req: &'a Request) -> Self {
+        Self {
+            url: &req.url,
+            download_type: if req.audio {
+                DownloadType::Audio
+            } else {
+                DownloadType::Video
+            },
+            quality: "best",
+            format: if req.audio { &req.format } else { "any" },
+            auto_start: true,
+            split_by_chapters: req.chapters,
+        }
+    }
+}
+
+/// The JSON answer of `POST /add`.
+#[derive(Debug, Deserialize)]
+struct AddResponse {
+    status: AddStatus,
+    msg: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum AddStatus {
+    Ok,
+    Error,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -89,19 +125,21 @@ pub enum AddOutcome {
 
 /// Read the answer of `POST /add`. `http_ok` is whether the HTTP status was 2xx.
 pub fn parse_add_response(http_ok: bool, body: &str) -> AddOutcome {
-    let parsed: Option<Value> = serde_json::from_str(body).ok();
-    let status = parsed
-        .as_ref()
-        .and_then(|v| v.get("status"))
-        .and_then(Value::as_str);
-    let msg = parsed
-        .as_ref()
-        .and_then(|v| v.get("msg"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    match (http_ok, status) {
-        (true, Some("ok")) => AddOutcome::Queued { msg },
-        (_, Some("error")) => AddOutcome::Rejected(msg.unwrap_or_else(|| "unknown error".into())),
+    match (http_ok, serde_json::from_str::<AddResponse>(body)) {
+        (
+            true,
+            Ok(AddResponse {
+                status: AddStatus::Ok,
+                msg,
+            }),
+        ) => AddOutcome::Queued { msg },
+        (
+            _,
+            Ok(AddResponse {
+                status: AddStatus::Error,
+                msg,
+            }),
+        ) => AddOutcome::Rejected(msg.unwrap_or_else(|| "unknown error".into())),
         _ => {
             let text = body.trim();
             AddOutcome::Rejected(if text.is_empty() {
@@ -113,7 +151,38 @@ pub fn parse_add_response(http_ok: bool, body: &str) -> AddOutcome {
     }
 }
 
-/// A finished (or failed) entry of MeTube's `done` list.
+/// The parts of MeTube's `GET /history` answer the plugin reads.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct History {
+    #[serde(default)]
+    pub done: Vec<HistoryEntry>,
+}
+
+/// One entry of the `done` list.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct HistoryEntry {
+    pub url: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub status: EntryStatus,
+    #[serde(default)]
+    pub msg: Option<String>,
+    #[serde(default)]
+    pub timestamp: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EntryStatus {
+    Finished,
+    Error,
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+/// A finished (or failed) download, ready to report.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Finished {
     pub url: String,
@@ -121,6 +190,22 @@ pub struct Finished {
     pub ok: bool,
     pub msg: Option<String>,
     pub timestamp: Option<u64>,
+}
+
+impl From<&HistoryEntry> for Finished {
+    fn from(e: &HistoryEntry) -> Self {
+        Self {
+            url: e.url.clone(),
+            title: e
+                .title
+                .clone()
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| e.url.clone()),
+            ok: e.status == EntryStatus::Finished,
+            msg: e.msg.clone(),
+            timestamp: e.timestamp,
+        }
+    }
 }
 
 /// The YouTube video id of a URL, for the forms yt-dlp and people use.
@@ -169,48 +254,25 @@ pub fn same_target(a: &str, b: &str) -> bool {
     }
 }
 
-/// Entries of a `/history` answer's `done` list for `url`.
-pub fn done_for(history: &Value, url: &str) -> Vec<Finished> {
-    let Some(done) = history.get("done").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    done.iter()
-        .filter_map(|e| {
-            let entry_url = e.get("url")?.as_str()?;
-            if !same_target(entry_url, url) {
-                return None;
-            }
-            let status = e.get("status").and_then(Value::as_str).unwrap_or("");
-            Some(Finished {
-                url: entry_url.to_owned(),
-                title: e
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .filter(|t| !t.is_empty())
-                    .unwrap_or(entry_url)
-                    .to_owned(),
-                ok: status == "finished",
-                msg: e.get("msg").and_then(Value::as_str).map(str::to_owned),
-                timestamp: e.get("timestamp").and_then(Value::as_u64),
-            })
-        })
-        .collect()
+/// Entries of the `done` list for `url`.
+pub fn done_for<'a>(history: &'a History, url: &'a str) -> impl Iterator<Item = &'a HistoryEntry> {
+    history
+        .done
+        .iter()
+        .filter(move |e| same_target(&e.url, url))
 }
 
 /// Timestamps of the `done` entries for `url` that already exist, so that a
 /// later download of the same URL is not mistaken for an old result.
-pub fn seen_timestamps(history: &Value, url: &str) -> HashSet<u64> {
-    done_for(history, url)
-        .into_iter()
-        .filter_map(|e| e.timestamp)
-        .collect()
+pub fn seen_timestamps(history: &History, url: &str) -> HashSet<u64> {
+    done_for(history, url).filter_map(|e| e.timestamp).collect()
 }
 
 /// The first entry for `url` in `done` that was not in `seen`.
-pub fn new_finished(history: &Value, url: &str, seen: &HashSet<u64>) -> Option<Finished> {
+pub fn new_finished(history: &History, url: &str, seen: &HashSet<u64>) -> Option<Finished> {
     done_for(history, url)
-        .into_iter()
         .find(|e| e.timestamp.is_none_or(|ts| !seen.contains(&ts)))
+        .map(Finished::from)
 }
 
 /// Accept only http(s) URLs with a host; returns the trimmed input.
@@ -230,7 +292,7 @@ fn truncate(text: &str) -> String {
 async fn post_add(svc: &Service, req: &Request) -> Result<AddOutcome> {
     let resp = svc
         .post("add")?
-        .json(&build_add_body(req))
+        .json(&AddBody::from(req))
         .send()
         .await
         .context("POST /add")?;
@@ -239,7 +301,7 @@ async fn post_add(svc: &Service, req: &Request) -> Result<AddOutcome> {
     Ok(parse_add_response(http_ok, &body))
 }
 
-async fn fetch_history(svc: &Service) -> Result<Value> {
+async fn fetch_history(svc: &Service) -> Result<History> {
     let resp = svc.get("history")?.send().await.context("GET /history")?;
     let resp = resp.error_for_status().context("GET /history")?;
     resp.json().await.context("reading /history")
@@ -420,7 +482,17 @@ impl Plugin for Metube {
 mod tests {
     use std::collections::BTreeMap;
 
+    use serde_json::{Value, json};
+
     use super::*;
+
+    fn body(req: &Request) -> Value {
+        serde_json::to_value(AddBody::from(req)).unwrap()
+    }
+
+    fn history(v: Value) -> History {
+        serde_json::from_value(v).unwrap()
+    }
 
     fn req(audio: bool) -> Request {
         Request {
@@ -433,13 +505,14 @@ mod tests {
 
     #[test]
     fn add_body_shapes() {
-        let a = build_add_body(&req(true));
+        let a = body(&req(true));
+        assert_eq!(a["url"], "https://youtu.be/dQw4w9WgXcQ");
         assert_eq!(a["download_type"], "audio");
         assert_eq!(a["quality"], "best");
         assert_eq!(a["format"], "opus");
         assert_eq!(a["auto_start"], true);
         assert_eq!(a["split_by_chapters"], false);
-        let v = build_add_body(&Request {
+        let v = body(&Request {
             chapters: true,
             ..req(false)
         });
@@ -519,7 +592,7 @@ mod tests {
 
     #[test]
     fn finds_only_new_done_entries() {
-        let h: Value = serde_json::from_str(HISTORY).unwrap();
+        let h: History = serde_json::from_str(HISTORY).unwrap();
         let url = "https://youtu.be/abc";
         let seen = seen_timestamps(&h, url);
         assert_eq!(seen, HashSet::from([100, 300]));
@@ -527,9 +600,9 @@ mod tests {
         assert_eq!(new_finished(&h, url, &seen), None);
         // a fresh entry (timestamp 400) is picked up even with an older one present
         let mut h2 = h.clone();
-        h2["done"].as_array_mut().unwrap().push(json!({
+        h2.done.push(serde_json::from_value(json!({
             "url": "https://www.youtube.com/watch?v=abc", "title": "New", "status": "finished", "timestamp": 400
-        }));
+        })).unwrap());
         let got = new_finished(&h2, url, &seen).unwrap();
         assert_eq!(got.title, "New");
         assert!(got.ok);
@@ -538,7 +611,7 @@ mod tests {
 
     #[test]
     fn reports_failure_with_message() {
-        let h: Value = serde_json::from_str(HISTORY).unwrap();
+        let h: History = serde_json::from_str(HISTORY).unwrap();
         let got = new_finished(&h, "https://youtu.be/abc", &HashSet::from([100])).unwrap();
         assert!(!got.ok);
         assert_eq!(got.msg.as_deref(), Some("ERROR: private"));
@@ -548,13 +621,16 @@ mod tests {
     #[test]
     fn empty_or_odd_history_is_safe() {
         assert_eq!(
-            new_finished(&json!({}), "https://a.b/c", &HashSet::new()),
+            new_finished(&history(json!({})), "https://a.b/c", &HashSet::new()),
             None
         );
-        assert_eq!(
-            new_finished(&json!({"done": 3}), "https://a.b/c", &HashSet::new()),
-            None
-        );
+        // unknown statuses and missing optional fields are tolerated
+        let h = history(json!({"done": [{"url": "https://a.b/c", "status": "weird"}]}));
+        let got = new_finished(&h, "https://a.b/c", &HashSet::new()).unwrap();
+        assert!(!got.ok);
+        assert_eq!(got.title, "https://a.b/c");
+        // a malformed answer is an error, not an empty history
+        assert!(serde_json::from_value::<History>(json!({"done": 3})).is_err());
     }
 
     #[test]
