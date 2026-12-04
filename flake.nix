@@ -23,7 +23,10 @@
           preBuild = "unset AWS_LC_SYS_USE_SYSTEM";
           # the live MeTube test is #[ignore]d, everything else is offline
           doCheck = true;
-          meta.mainProgram = "meowbot";
+          meta = {
+            mainProgram = "meowbot";
+            license = pkgs.lib.licenses.agpl3Plus;
+          };
         };
       });
 
