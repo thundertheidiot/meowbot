@@ -1,0 +1,18 @@
+jobs:
+  update:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+        name: Repository dispatch
+        run: |-
+          gh workflow run build-package.yaml \
+            --repo thundertheidiot/nixdots \
+            --ref main \
+            -f package=nixosConfigurations.server2.pkgs.mpkgs.meowbot \
+            -f flake-input=meowbot
+name: Update meowbot in nixdots
+"on":
+  push: {}
