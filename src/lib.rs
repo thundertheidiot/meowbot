@@ -5,11 +5,13 @@
 //! - [`plugin`]: the [`plugin::Plugin`] trait and the per message [`plugin::Ctx`].
 //! - [`services`]: HTTP clients for local services from the config.
 //! - [`plugins`]: the built in plugins and the registry new ones are added to.
+//! - [`polls`]: polls as a selection interface for plugins.
 
 pub mod bot;
 pub mod command;
 pub mod config;
 pub mod plugin;
 pub mod plugins;
+pub mod polls;
 pub mod services;
 pub mod session;

@@ -6,7 +6,10 @@
   outputs =
     { self, nixpkgs }:
     let
-      systems = [ "x86_64-linux" "aarch64-linux" ];
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
       forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
@@ -16,7 +19,11 @@
           version = "0.1.0";
           src = self;
           cargoLock.lockFile = ./Cargo.lock;
-          nativeBuildInputs = with pkgs; [ cmake perl pkg-config ];
+          nativeBuildInputs = with pkgs; [
+            cmake
+            perl
+            pkg-config
+          ];
           buildInputs = [ pkgs.sqlite ];
           # nixpkgs sets AWS_LC_SYS_USE_SYSTEM=1, but aws-lc-sys 0.47 needs a
           # newer AWS-LC than nixpkgs ships; build the vendored copy instead
@@ -31,7 +38,12 @@
       });
 
       nixosModules.default =
-        { config, lib, pkgs, ... }:
+        {
+          config,
+          lib,
+          pkgs,
+          ...
+        }:
         let
           cfg = config.services.meowbot;
           toml = pkgs.formats.toml { };
@@ -106,6 +118,8 @@
           ];
           # lets rust-analyzer find the std sources
           RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+
+          MEOWBOT_CONFIG = "./meowbot.toml";
         };
       });
     };

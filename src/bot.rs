@@ -14,9 +14,12 @@ use matrix_sdk::{
         api::client::state::get_state_events,
         events::{
             OriginalStateEvent, StaticEventContent,
+            poll::unstable_response::OriginalSyncUnstablePollResponseEvent,
             room::{
                 member::{MembershipState, StrippedRoomMemberEvent, SyncRoomMemberEvent},
-                message::{MessageType, OriginalSyncRoomMessageEvent, Relation},
+                message::{
+                    FileMessageEventContent, MessageType, OriginalSyncRoomMessageEvent, Relation,
+                },
             },
         },
     },
@@ -31,6 +34,7 @@ use crate::{
     },
     config::{Config, matches_list},
     plugin::{Ctx, Plugin, Setup},
+    polls::Polls,
     services::Services,
     session::{self, Paths},
 };
@@ -46,6 +50,13 @@ struct StructuredMessage {
 struct StructuredContent {
     #[serde(rename = "org.matrix.msc4391.command")]
     command: Option<InvocationBlock>,
+}
+
+/// The caption of a file message (MSC2530): with a `filename`, a `body`
+/// that differs from it is the caption; without one, `body` is the name.
+pub fn file_caption(file: &FileMessageEventContent) -> Option<&str> {
+    let name = file.filename.as_deref()?;
+    (file.body != name).then_some(file.body.as_str())
 }
 
 /// Retry delay for sync failures; gives up only when the session is gone.
@@ -75,6 +86,7 @@ struct Inner {
     user_id: OwnedUserId,
     plugins: Vec<Arc<dyn Plugin>>,
     commands: Commands,
+    polls: Polls,
     /// command name -> index into `plugins`
     owners: HashMap<String, usize>,
 }
@@ -142,6 +154,7 @@ impl Bot {
             user_id,
             plugins,
             commands: Commands::new(specs),
+            polls: Polls::default(),
             owners,
         }));
         Ok((bot, paths))
@@ -158,6 +171,10 @@ impl Bot {
     }
     pub fn commands(&self) -> &Commands {
         &self.0.commands
+    }
+    /// Open polls, for asking users to pick something.
+    pub fn polls(&self) -> &Polls {
+        &self.0.polls
     }
     pub fn user_id(&self) -> &UserId {
         &self.0.user_id
@@ -204,6 +221,20 @@ impl Bot {
             move |ev: OriginalSyncRoomMessageEvent, room: Room, raw: RawEvent| {
                 let bot = bot.clone();
                 async move { bot.on_message(ev, room, raw).await }
+            },
+        );
+        let bot = self.clone();
+        client.add_event_handler(
+            move |ev: OriginalSyncUnstablePollResponseEvent, room: Room| {
+                let bot = bot.clone();
+                async move {
+                    if ev.sender != bot.user_id()
+                        && room.state() == RoomState::Joined
+                        && bot.is_allowed(&ev.sender)
+                    {
+                        bot.polls().on_response(&ev, &room).await;
+                    }
+                }
             },
         );
         let bot = self.clone();
@@ -293,12 +324,18 @@ impl Bot {
         if matches!(ev.content.relates_to, Some(Relation::Replacement(_))) {
             return; // edits
         }
-        let MessageType::Text(text) = &ev.content.msgtype else {
-            return;
-        };
         if !self.is_allowed(&ev.sender) {
             return;
         }
+        // text, or a file whose caption may be a command
+        let (body, file) = match &ev.content.msgtype {
+            MessageType::Text(text) => (text.body.as_str(), None),
+            MessageType::File(file) => match file_caption(file) {
+                Some(caption) => (caption, Some(file.clone())),
+                None => return,
+            },
+            _ => return,
+        };
 
         let block = serde_json::from_str::<StructuredMessage>(raw.get())
             .ok()
@@ -315,7 +352,7 @@ impl Bot {
             }
             None => self
                 .commands()
-                .parse_text(&text.body, &self.config().bot.prefixes),
+                .parse_text(body, &self.config().bot.prefixes),
         };
 
         let ctx = Ctx {
@@ -323,7 +360,8 @@ impl Bot {
             room,
             sender: ev.sender.clone(),
             event_id: ev.event_id.clone(),
-            body: text.body.clone(),
+            body: body.to_owned(),
+            file,
         };
 
         match parsed {
