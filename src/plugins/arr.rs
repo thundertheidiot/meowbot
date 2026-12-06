@@ -490,6 +490,10 @@ pub struct LibraryConfig {
     pub season_folder: bool,
     /// Sonarr: root folder for `--anime` series; `root_folder` rules when unset.
     pub anime_root_folder: Option<String>,
+    /// Base URL of the app's web UI, for links to an item's page; the
+    /// service `url` when unset. Set it when the bot reaches the API on an
+    /// internal address.
+    pub web_url: Option<String>,
 }
 
 impl Default for LibraryConfig {
@@ -508,6 +512,7 @@ impl Default for LibraryConfig {
             monitor: "all".to_owned(),
             season_folder: true,
             anime_root_folder: None,
+            web_url: None,
         }
     }
 }
@@ -522,6 +527,7 @@ const COMMON_KEYS: &[&str] = &[
     "poll_timeout_mins",
     "admin_only",
     "lookup_timeout_secs",
+    "web_url",
 ];
 
 /// Match `value` against allowed spellings, any case, returning the canonical one.
@@ -552,6 +558,8 @@ pub trait Kind: Send + Sync + 'static {
     const ADD_PATH: &'static str;
     /// Its metadata server, named when lookups keep failing.
     const UPSTREAM: &'static str;
+    /// Web UI route of an item, before its `titleSlug`, e.g. "movie".
+    const PAGE_PATH: &'static str;
     /// `[plugins.<name>]` keys only this kind reads.
     const EXTRA_KEYS: &'static [&'static str] = &[];
 
@@ -644,10 +652,23 @@ fn overview(item: &Item) -> String {
         .unwrap_or_default()
 }
 
+/// The item's page in the app's web UI under `web`, e.g.
+/// `https://radarr.example/movie/the-matrix-603`.
+pub fn page_url<K: Kind>(web: &url::Url, item: &Item) -> Option<String> {
+    let slug = item.str("titleSlug").filter(|s| {
+        s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    })?;
+    let url = web.join(&format!("{}/{slug}", K::PAGE_PATH)).ok()?;
+    link_url(url.as_str())
+}
+
 /// "Search, pick, add" for a library app.
 pub struct Library<K> {
     api: Api,
     cfg: Arc<LibraryConfig>,
+    /// Base of the web UI, ending in `/`.
+    web: url::Url,
     kind: PhantomData<K>,
 }
 
@@ -656,6 +677,7 @@ impl<K> Clone for Library<K> {
         Self {
             api: self.api.clone(),
             cfg: self.cfg.clone(),
+            web: self.web.clone(),
             kind: PhantomData,
         }
     }
@@ -683,12 +705,28 @@ impl<K: Kind> Library<K> {
             );
         }
         K::check(&mut cfg).map_err(wrap)?;
+        let mut web = match cfg.web_url.as_deref() {
+            Some(raw) => url::Url::parse(raw)
+                .ok()
+                .filter(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "[plugins.{}] web_url `{raw}` is not an http(s) URL",
+                        K::NAME
+                    )
+                })?,
+            None => svc.base.clone(),
+        };
+        if !web.path().ends_with('/') {
+            web.set_path(&format!("{}/", web.path()));
+        }
         Ok(Some(Self {
             api: Api {
                 svc: svc.clone(),
                 app: K::APP,
             },
             cfg: Arc::new(cfg),
+            web,
             kind: PhantomData,
         }))
     }
@@ -801,8 +839,13 @@ impl<K: Kind> Library<K> {
         id: i64,
         part: Option<i64>,
     ) -> Result<()> {
+        // the poll is cramped; the app's own page lists every release
+        let page = match page_url::<K>(&self.web, item) {
+            Some(url) => format!(" ([all releases in {}]({url}))", K::APP),
+            None => String::new(),
+        };
         ctx.reply(format!(
-            "🔎 searching releases of {}…",
+            "🔎 searching releases of {}…{page}",
             escape(&item.name())
         ))
         .await?;

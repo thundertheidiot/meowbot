@@ -1,0 +1,143 @@
+Only in a/livekit: Cargo.lock
+diff -ru a/livekit/src/lib.rs livekit/src/lib.rs
+--- a/livekit/src/lib.rs	2026-12-06 12:24:20.700262132 +0200
++++ b/livekit/src/lib.rs	2026-12-06 12:26:53.606997483 +0200
+@@ -14,6 +14,9 @@
+ 
+ #![doc = include_str!("../README.md")]
+ 
++// LOCAL PATCH: vendored copy, keep upstream warnings out of our build.
++#![allow(warnings)]
++
+ mod plugin;
+ pub mod proto;
+ mod room;
+@@ -38,6 +41,32 @@
+ 
+ pub use room::*;
+ 
++/// LOCAL PATCH (matrixmusicstreamer): high-quality stereo Opus publishing.
++///
++/// Upstream's Rust SDK never requests stereo outside single-PC mode, so
++/// libwebrtc encodes mono Opus in VoIP (speech) mode at ~32 kbps, whatever
++/// `AudioEncoding::max_bitrate` says. Setting a non-zero bitrate here makes
++/// published audio tracks advertise `TfStereo` to the SFU and adds
++/// `stereo=1;sprop-stereo=1;maxaveragebitrate=N` to the Opus fmtp of the
++/// SFU's answer, which is what livekit-client (JS) does.
++pub mod music_patch {
++    use std::sync::atomic::{AtomicU32, Ordering};
++
++    static OPUS_STEREO_BITRATE: AtomicU32 = AtomicU32::new(0);
++
++    /// 0 disables the patch (upstream behaviour). Call before publishing.
++    pub fn set_opus_stereo_bitrate(bps: u32) {
++        OPUS_STEREO_BITRATE.store(bps, Ordering::Relaxed);
++    }
++
++    pub fn opus_stereo_bitrate() -> Option<u32> {
++        match OPUS_STEREO_BITRATE.load(Ordering::Relaxed) {
++            0 => None,
++            b => Some(b),
++        }
++    }
++}
++
+ /// `use livekit::prelude::*;` to import livekit types
+ pub mod prelude;
+ 
+diff -ru a/livekit/src/room/participant/local_participant.rs livekit/src/room/participant/local_participant.rs
+--- a/livekit/src/room/participant/local_participant.rs	2026-12-06 12:24:20.703727119 +0200
++++ b/livekit/src/room/participant/local_participant.rs	2026-12-06 12:24:41.762028100 +0200
+@@ -84,6 +84,12 @@
+         req.audio_features.push(proto::AudioTrackFeature::TfPreconnectBuffer as i32);
+     }
+ 
++    // LOCAL PATCH: see crate::music_patch.
++    if matches!(track, LocalTrack::Audio(_)) && crate::music_patch::opus_stereo_bitrate().is_some() {
++        req.stereo = true;
++        req.audio_features.push(proto::AudioTrackFeature::TfStereo as i32);
++    }
++
+     req.packet_trailer_features =
+         options.frame_metadata_features.to_proto().into_iter().map(|f| f as i32).collect();
+ 
+diff -ru a/livekit/src/rtc_engine/peer_transport.rs livekit/src/rtc_engine/peer_transport.rs
+--- a/livekit/src/rtc_engine/peer_transport.rs	2026-12-06 12:24:20.707765468 +0200
++++ b/livekit/src/rtc_engine/peer_transport.rs	2026-12-06 12:24:59.973378933 +0200
+@@ -177,6 +177,21 @@
+             }
+         }
+ 
++        // LOCAL PATCH: see crate::music_patch. Our send encoder is configured
++        // from the remote (SFU) answer's Opus fmtp.
++        let remote_description = match crate::music_patch::opus_stereo_bitrate() {
++            Some(bps) if remote_description.sdp_type() == SdpType::Answer => {
++                let sdp = remote_description.to_string();
++                let munged = Self::munge_opus_stereo_hq(&sdp, bps);
++                if munged == sdp {
++                    remote_description
++                } else {
++                    Self::parse_munged(&munged, SdpType::Answer).unwrap_or(remote_description)
++                }
++            }
++            _ => remote_description,
++        };
++
+         self.peer_connection.set_remote_description(remote_description).await?;
+ 
+         // Apply every queued candidate, even if one fails. A candidate can be rejected on its
+@@ -395,6 +410,38 @@
+         munged
+     }
+ 
++    /// LOCAL PATCH: set `stereo=1;sprop-stereo=1;maxaveragebitrate=<bps>` on
++    /// every Opus fmtp line, replacing any existing values.
++    fn munge_opus_stereo_hq(sdp: &str, bps: u32) -> String {
++        let eol = if sdp.contains("\r\n") { "\r\n" } else { "\n" };
++        let lines: Vec<&str> = sdp.split(eol).collect();
++        let opus_pts: Vec<&str> = lines.iter().filter_map(|l| opus_pt(l.trim())).collect();
++        let out: Vec<String> = lines
++            .iter()
++            .map(|line| {
++                let Some(rest) = line.strip_prefix("a=fmtp:") else { return line.to_string() };
++                let Some((pt, params)) = rest.split_once(' ') else { return line.to_string() };
++                if !opus_pts.contains(&pt) {
++                    return line.to_string();
++                }
++                let mut kept: Vec<&str> = params
++                    .split(';')
++                    .map(str::trim)
++                    .filter(|p| {
++                        !p.is_empty()
++                            && !p.starts_with("stereo=")
++                            && !p.starts_with("sprop-stereo=")
++                            && !p.starts_with("maxaveragebitrate=")
++                    })
++                    .collect();
++                let br = format!("maxaveragebitrate={bps}");
++                kept.extend(["stereo=1", "sprop-stereo=1", br.as_str()]);
++                format!("a=fmtp:{pt} {}", kept.join(";"))
++            })
++            .collect();
++        out.join(eol)
++    }
++
+     /// Parses munged SDP, logging and returning `None` if libwebrtc rejects it.
+     fn parse_munged(munged: &str, sdp_type: SdpType) -> Option<SessionDescription> {
+         SessionDescription::parse(munged, sdp_type)
+@@ -1244,6 +1291,15 @@
+     }
+ 
+     #[test]
++    fn opus_stereo_hq_munging() {
++        let sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111 63\r\na=rtpmap:111 opus/48000/2\r\na=rtpmap:63 red/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1;stereo=0\r\na=fmtp:63 111/111\r\n";
++        let out = PeerTransport::munge_opus_stereo_hq(sdp, 128000);
++        assert!(out.contains("a=fmtp:111 minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=128000\r\n"), "{out}");
++        assert!(out.contains("a=fmtp:63 111/111\r\n"));
++        assert_eq!(PeerTransport::munge_opus_stereo_hq(&out, 128000), out);
++    }
++
++    #[test]
+     fn stereo_is_added_for_opus_fmtp_only_once() {
+         let sdp = "v=0\n\
+ o=- 0 0 IN IP4 127.0.0.1\n\

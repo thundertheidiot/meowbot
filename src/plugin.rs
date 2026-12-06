@@ -56,6 +56,10 @@ pub trait Plugin: Send + Sync + 'static {
     async fn start(&self, _bot: &Bot) -> Result<()> {
         Ok(())
     }
+
+    /// Called when the bot shuts down; clean up anything others can see
+    /// (like leaving a call). Kept short: the process exits right after.
+    async fn stop(&self) {}
 }
 
 /// What a plugin's loader gets to build itself from.

@@ -8,6 +8,8 @@ use crate::plugin::Loader;
 pub mod arr;
 pub mod help;
 pub mod metube;
+#[cfg(feature = "music")]
+pub mod music;
 pub mod prowlarr;
 pub mod qbittorrent;
 pub mod radarr;
@@ -17,6 +19,8 @@ pub mod sonarr;
 pub const PLUGINS: &[(&str, Loader)] = &[
     ("help", help::load),
     ("metube", metube::load),
+    #[cfg(feature = "music")]
+    ("music", music::load),
     ("prowlarr", prowlarr::load),
     ("qbittorrent", qbittorrent::load),
     ("radarr", radarr::load),

@@ -65,6 +65,7 @@ max_results = 10            # results in the poll, 1-19
 poll_timeout_mins = 30      # close the poll unanswered after this long
 admin_only = false          # only admins may add movies
 lookup_timeout_secs = 60    # searches go via Radarr's metadata server, which can be slow
+# web_url = "https://radarr.example.com"  # web UI for links to the movie's page; default: the service url
 
 # Sonarr (v4 or v5) for `!series [--anime] <title>`, same flow as Radarr
 [services.sonarr]
@@ -84,6 +85,7 @@ max_results = 10
 poll_timeout_mins = 30
 admin_only = false
 lookup_timeout_secs = 60
+# web_url = "https://sonarr.example.com"
 
 # Prowlarr for `!grab [--type=movies|tv|anime|music|books|software] <query>`:
 # searches every indexer, posts the best releases as a poll and sends the
@@ -118,3 +120,26 @@ poll_interval_secs = 30
 # username = "admin"                        # only when the bot isn't whitelisted
 # password_file = "/run/secrets/qbittorrent_password"
 admin_only = true          # !downloads and !torrent add; !torrent notify is always admin only
+
+# Navidrome into the room's call (Element Call / MatrixRTC, encrypted rooms
+# too): `!play <query>` joins the call and plays the best match, `!add` queues
+# it, `!search` picks from a poll, `!random [n]`, `!skip`, `!clear`, `!np`,
+# `!queue`, `!volume [0-200]`, `!join`, and `!stop` leaves the call.
+# Needs ffmpeg in PATH (the nix package brings its own) and a MatrixRTC
+# backend (lk-jwt-service + LiveKit) on the homeserver.
+[services.navidrome]
+url = "https://navidrome.nya.meowcloud.net"
+
+[plugins.music]
+api_key_file = "/run/secrets/navidrome_api_key"  # an `nds_...` key from "Players & API keys"
+# service = "navidrome"     # the [services.<name>] table with the url
+bitrate = 128000            # Opus, stereo, bits/s (max 510000)
+volume = 100                # starting volume, 0-200
+announce = true             # "now playing" notices
+leave_when_alone_secs = 120 # leave after being alone in the call this long; 0 = never
+max_results = 10            # songs in a !search poll
+poll_timeout_mins = 15
+random_count = 10           # default for !random
+# red = false               # redundant audio; never used in encrypted rooms
+# ffmpeg = "ffmpeg"
+admin_only = false

@@ -28,6 +28,7 @@ impl Kind for Radarr {
     const LOOKUP_PATH: &'static str = "api/v3/movie/lookup";
     const ADD_PATH: &'static str = "api/v3/movie";
     const UPSTREAM: &'static str = "api.radarr.video";
+    const PAGE_PATH: &'static str = "movie";
     const EXTRA_KEYS: &'static [&'static str] = &["minimum_availability"];
 
     fn check(cfg: &mut LibraryConfig) -> anyhow::Result<()> {
@@ -88,7 +89,7 @@ pub fn load(setup: &Setup) -> anyhow::Result<Option<Arc<dyn Plugin>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plugins::arr::{add_body, label, parse_items, tests::service};
+    use crate::plugins::arr::{add_body, label, page_url, parse_items, tests::service};
 
     fn found() -> Vec<Item> {
         parse_items(json!([
@@ -116,6 +117,12 @@ mod tests {
             Radarr::link(&f[2]).as_deref(),
             Some("https://www.imdb.com/title/tt9/")
         );
+        let web = url::Url::parse("https://radarr.example/sub/").unwrap();
+        assert_eq!(
+            page_url::<Radarr>(&web, &f[0]).as_deref(),
+            Some("https://radarr.example/sub/movie/the-matrix-603")
+        );
+        assert_eq!(page_url::<Radarr>(&web, &f[2]), None);
         assert_eq!(Radarr::status(&f[1]), "downloaded");
         assert_eq!(Radarr::status(&f[0]), "not monitored");
         assert!(Radarr::complete(&f[1]) && !Radarr::complete(&f[0]));
