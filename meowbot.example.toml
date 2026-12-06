@@ -99,18 +99,22 @@ admin_only = false
 search_timeout_secs = 90    # slow indexers hold searches up
 
 # qBittorrent: announces finished torrents, `!downloads` lists active ones, and
-# `!torrent` adds a magnet link or a .torrent (uploaded with `!torrent` as its
-# caption, or replied to) and replies in that thread when it finishes.
+# `!torrent add` (`!ta`) adds a magnet link or a .torrent (uploaded with
+# `!torrent add` as its caption, or replied to) and replies in that thread when
+# it finishes. Admins pick the rooms finished torrents are announced in with
+# `!torrent notify add|remove [room]` (`!tna`/`!tnr`, this room by default) and
+# `!torrent notify list` (`!tnl`); the list is saved in the data dir.
 # Through the reverse proxy (whitelisted in AuthSubnetWhitelist) no login is needed
 [services.qbittorrent]
 url = "https://torrent.nya.meowcloud.net"
 
 [plugins.qbittorrent]
-# rooms told when a torrent finishes: ids as the client shows them (v12 rooms
-# are just "!abc", older ones "!abc:server") or aliases ("#media:meowcloud.net")
+# starting notify rooms, used only until an admin changes them with
+# `!torrent notify`: ids as the client shows them (v12 rooms are just "!abc",
+# older ones "!abc:server") or aliases ("#media:meowcloud.net")
 notify_rooms = ["!g86gyxkyU1Lu7Lm8bvWS4J5wgEQAtB6CMwl_wolIrx0"]
 categories = []             # only these categories, e.g. ["radarr", "tv-sonarr"]; empty = all
 poll_interval_secs = 30
 # username = "admin"                        # only when the bot isn't whitelisted
 # password_file = "/run/secrets/qbittorrent_password"
-admin_only = false
+admin_only = true          # !downloads and !torrent add; !torrent notify is always admin only

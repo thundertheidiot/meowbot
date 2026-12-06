@@ -91,8 +91,9 @@ nixpkgs#sonarr -c Sonarr ...`, a root folder like `/tmp/sonarr-series`, and
 
 It prints a temporary admin password; put it in `dev/data/qbittorrent/password`
 and add `[services.qbittorrent]` (`url = "http://127.0.0.1:8090"`) and
-`[plugins.qbittorrent]` (`notify_rooms`, `username = "admin"`, `password_file`)
-to a copy of `dev/meowbot.toml`. To see a notice without downloading anything,
+`[plugins.qbittorrent]` (`username = "admin"`, `password_file`) to a copy of
+`dev/meowbot.toml`, then run `!tna` (`!torrent notify add`) as an admin in the room that
+should get the notices. To see a notice without downloading anything,
 make a torrent of a local file (`nix shell nixpkgs#mktorrent -c mktorrent -p`),
 add it with a save path that lacks the file, copy the file there and recheck.
 Login test: `QBIT_URL=http://127.0.0.1:8090 QBIT_USER=admin QBIT_PASSWORD=...
