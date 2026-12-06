@@ -1,7 +1,15 @@
-//! qBittorrent: announces finished torrents in the configured rooms,
-//! `!downloads` lists what is still downloading, and `!torrent` adds a magnet
-//! link or a .torrent file (uploaded with `!torrent` as its caption, or
-//! replied to) and replies in its thread when that torrent finishes.
+//! qBittorrent: announces finished torrents in the notify rooms,
+//! `!downloads` lists what is still downloading, and `!torrent add` (`!ta`)
+//! adds a magnet link or a .torrent file (uploaded with `!torrent add` as its
+//! caption, or replied to) and replies in its thread when that torrent
+//! finishes.
+//!
+//! Admins manage the notify rooms at runtime with `!torrent notify add`
+//! (`!tna`) and `!torrent notify remove` (`!tnr`), which take a room or use
+//! the current one, and `!torrent notify list` (`!tnl`). The short aliases
+//! are single words, which clients complete better than spaced names.
+//! The list is kept in `qbittorrent-notify-rooms.json` in the data dir; the
+//! `notify_rooms` config option only seeds it before that file exists.
 //!
 //! Needs a `[services.qbittorrent]` table. Through a whitelisted subnet (e.g.
 //! the reverse proxy's address in `AuthSubnetWhitelist`) no login is needed;
@@ -62,7 +70,9 @@ const ETA_INFINITE: i64 = 8_640_000;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    /// Rooms (ids) told when a torrent finishes; empty turns that off.
+    /// Rooms (ids or aliases) told when a torrent finishes. Only the starting
+    /// list: once an admin changes it with `!torrent notify`, the saved list
+    /// in the data dir is used instead.
     pub notify_rooms: Vec<String>,
     /// Only announce torrents in these categories; empty means all.
     pub categories: Vec<String>,
@@ -71,7 +81,8 @@ pub struct Config {
     /// WebUI login, when the bot isn't in the auth whitelist.
     pub username: Option<String>,
     pub password_file: Option<PathBuf>,
-    /// Only admins may run `!downloads` and `!torrent`.
+    /// Only admins may run `!downloads` and `!torrent add`. The
+    /// `!torrent notify` commands are always admin only.
     pub admin_only: bool,
 }
 
@@ -83,7 +94,7 @@ impl Default for Config {
             poll_interval_secs: 30,
             username: None,
             password_file: None,
-            admin_only: false,
+            admin_only: true,
         }
     }
 }
@@ -573,9 +584,107 @@ type Requests = Arc<Mutex<Pending>>;
 /// Most `!torrent` torrents waited on at once.
 const MAX_REQUESTS: usize = 256;
 
+/// The rooms told when a torrent finishes, saved to a file on every change.
+pub struct NotifyRooms {
+    path: PathBuf,
+    rooms: Mutex<Vec<String>>,
+}
+
+impl NotifyRooms {
+    /// Read the saved list, or start from `seed` when nothing is saved yet.
+    pub fn load(path: PathBuf, seed: &[String]) -> Result<Self> {
+        let rooms = match std::fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text)
+                .with_context(|| format!("parsing {}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => seed.to_vec(),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        Ok(Self {
+            path,
+            rooms: Mutex::new(rooms),
+        })
+    }
+
+    pub fn list(&self) -> Vec<String> {
+        self.rooms.lock().unwrap().clone()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rooms.lock().unwrap().is_empty()
+    }
+
+    /// Change the list and save it; nothing changes when saving fails.
+    /// Returns what `change` returned.
+    fn update<R>(&self, change: impl FnOnce(&mut Vec<String>) -> R) -> Result<R> {
+        let mut rooms = self.rooms.lock().unwrap();
+        let mut next = rooms.clone();
+        let out = change(&mut next);
+        if next != *rooms {
+            self.save(&next)?;
+            *rooms = next;
+        }
+        Ok(out)
+    }
+
+    fn save(&self, rooms: &[String]) -> Result<()> {
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(rooms)?)
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        std::fs::rename(&tmp, &self.path)
+            .with_context(|| format!("writing {}", self.path.display()))?;
+        Ok(())
+    }
+
+    /// Add `room` unless an entry already names it; true when added.
+    pub fn add(&self, room: &str) -> Result<bool> {
+        self.update(|rooms| {
+            if rooms.iter().any(|r| same_entry(r, room)) {
+                return false;
+            }
+            rooms.push(room.to_owned());
+            true
+        })
+    }
+
+    /// Remove the entries `matches` picks; returns them.
+    pub fn remove(&self, matches: impl Fn(&str) -> bool) -> Result<Vec<String>> {
+        self.update(|rooms| {
+            let (gone, keep) = rooms.drain(..).partition(|r| matches(r));
+            *rooms = keep;
+            gone
+        })
+    }
+}
+
+/// Whether two room entries name the same room as written (an id with and
+/// without the `:server` part counts as the same).
+pub fn same_entry(a: &str, b: &str) -> bool {
+    let (a, b) = (room_candidates(a), room_candidates(b));
+    a.iter().any(|x| b.contains(x))
+}
+
+/// A room given to `!torrent notify`, checked to be an id or alias.
+pub fn check_room(raw: &str) -> Result<String> {
+    let room = raw.trim();
+    if !(room.starts_with('!') || room.starts_with('#')) || room.len() < 2 {
+        bail!(
+            "{} is not a room id (!abc) or alias (#name:server)",
+            code(room)
+        );
+    }
+    if room.starts_with('#') && !room.contains(':') {
+        bail!("{} is missing its server, like #name:server", code(room));
+    }
+    Ok(room.to_owned())
+}
+
 pub struct Qbittorrent {
     client: Arc<Client>,
     cfg: Config,
+    notify: Arc<NotifyRooms>,
     requests: Requests,
     watching: std::sync::atomic::AtomicBool,
 }
@@ -611,9 +720,15 @@ async fn find_room(bot: &Bot, entry: &str) -> Option<Room> {
     })
 }
 
-/// Ask for changes forever; report finished `!magnet` torrents in their
+/// Ask for changes forever; report finished `!torrent` torrents in their
 /// thread and announce the others in the notify rooms.
-async fn watch(bot: Bot, client: Arc<Client>, cfg: Config, requests: Requests) {
+async fn watch(
+    bot: Bot,
+    client: Arc<Client>,
+    cfg: Config,
+    notify: Arc<NotifyRooms>,
+    requests: Requests,
+) {
     let mut state = Watch::default();
     let mut failing = false;
     let mut warned_rooms = HashSet::new();
@@ -639,7 +754,7 @@ async fn watch(bot: Bot, client: Arc<Client>, cfg: Config, requests: Requests) {
                     if !cfg.categories.is_empty() && !cfg.categories.contains(&t.category) {
                         continue;
                     }
-                    for entry in &cfg.notify_rooms {
+                    for entry in &notify.list() {
                         let Some(room) = find_room(&bot, entry).await else {
                             if warned_rooms.insert(entry.clone()) {
                                 warn!(room = %entry, "qbittorrent: the bot is not in this notify room (or the id is wrong)");
@@ -693,8 +808,105 @@ impl Qbittorrent {
             bot.clone(),
             self.client.clone(),
             self.cfg.clone(),
+            self.notify.clone(),
             self.requests.clone(),
         ));
+    }
+
+    /// The room a `!torrent notify` command is about: the `room` argument,
+    /// else the room it was sent in.
+    fn target_room(ctx: &Ctx, inv: &Invocation) -> Result<String> {
+        match inv.args.str("room").filter(|r| !r.trim().is_empty()) {
+            Some(r) => check_room(r),
+            None => Ok(ctx.room.room_id().to_string()),
+        }
+    }
+
+    async fn notify_add(&self, ctx: &Ctx, inv: &Invocation) -> Result<()> {
+        let room = Self::target_room(ctx, inv)?;
+        if !self.notify.add(&room)? {
+            ctx.reply(format!("{} is already a notify room", code(&room)))
+                .await?;
+            return Ok(());
+        }
+        info!(%room, by = %ctx.sender, "qbittorrent: notify room added");
+        self.ensure_watching(&ctx.bot);
+        let mut text = format!("I'll announce finished torrents in {}", code(&room));
+        if find_room(&ctx.bot, &room).await.is_none() {
+            text.push_str(", once I'm in it (I'm not in that room yet)");
+        }
+        ctx.reply(text).await?;
+        Ok(())
+    }
+
+    async fn notify_remove(&self, ctx: &Ctx, inv: &Invocation) -> Result<()> {
+        let room = Self::target_room(ctx, inv)?;
+        // aliases in the list name the room too when it is the one asked about
+        let mut aliases = HashSet::new();
+        if room.starts_with('!') {
+            for entry in self.notify.list().iter().filter(|e| e.starts_with('#')) {
+                if find_room(&ctx.bot, entry)
+                    .await
+                    .is_some_and(|r| same_entry(r.room_id().as_str(), &room))
+                {
+                    aliases.insert(entry.clone());
+                }
+            }
+        }
+        let gone = self
+            .notify
+            .remove(|e| same_entry(e, &room) || aliases.contains(e))?;
+        if gone.is_empty() {
+            ctx.reply(format!("{} is not a notify room", code(&room)))
+                .await?;
+            return Ok(());
+        }
+        info!(?gone, by = %ctx.sender, "qbittorrent: notify room removed");
+        let names: Vec<String> = gone.iter().map(|r| code(r)).collect();
+        ctx.reply(format!("stopped announcing in {}", names.join(", ")))
+            .await?;
+        Ok(())
+    }
+
+    async fn notify_list(&self, ctx: &Ctx) -> Result<()> {
+        let rooms = self.notify.list();
+        if rooms.is_empty() {
+            ctx.reply(format!(
+                "no notify rooms; add this one with {}",
+                code(&format!("{}torrent notify add", ctx.bot.prefix()))
+            ))
+            .await?;
+            return Ok(());
+        }
+        let mut lines = Vec::new();
+        for entry in &rooms {
+            let line = match find_room(&ctx.bot, entry).await {
+                Some(room) => {
+                    let name = room
+                        .cached_display_name()
+                        .map(|n| n.to_string())
+                        .unwrap_or_default();
+                    let id = room.room_id().as_str();
+                    let mut line = format!("- {}", code(entry));
+                    if entry != id {
+                        line.push_str(&format!(" ({})", code(id)));
+                    }
+                    if !name.is_empty() {
+                        line.push_str(&format!(" · {}", escape_markdown(&name)));
+                    }
+                    line
+                }
+                None => format!("- {} · ⚠️ I'm not in this room", code(entry)),
+            };
+            lines.push(line);
+        }
+        ctx.reply(format!(
+            "**notify rooms ({})**\n\n{}",
+            rooms.len(),
+            lines.join("\n")
+        ))
+        .await?;
+        Ok(())
     }
 
     async fn downloads(&self, ctx: &Ctx) -> Result<()> {
@@ -763,18 +975,18 @@ impl Qbittorrent {
             let source = Source::Link(check_link(link)?);
             return self.add_and_track(ctx, source, category).await;
         }
-        // a .torrent uploaded with `!torrent` as its caption
+        // a .torrent uploaded with `!torrent add` as its caption
         if let Some(file) = &ctx.file {
             let source = download_torrent(&ctx.bot, file).await?;
             return self.add_and_track(ctx, source, category).await;
         }
-        // `!torrent` sent as a reply to a .torrent file
+        // `!torrent add` sent as a reply to a .torrent file
         if let Some(file) = replied_file(ctx).await? {
             let source = download_torrent(&ctx.bot, &file).await?;
             return self.add_and_track(ctx, source, category).await;
         }
         bail!(
-            "give me a magnet link, upload the .torrent with `{p}torrent` as its caption, or reply `{p}torrent` to one",
+            "give me a magnet link, upload the .torrent with `{p}torrent add` as its caption, or reply `{p}torrent add` to one",
             p = ctx.bot.prefix()
         )
     }
@@ -905,8 +1117,12 @@ async fn download_capped(
     }
 }
 
+/// Where the notify rooms are saved.
+const NOTIFY_FILE: &str = "qbittorrent-notify-rooms.json";
+
 /// Check the config; the plugin needs a `[services.qbittorrent]` table.
-fn build(svc: Option<&Service>, cfg: Config) -> Result<Option<Qbittorrent>> {
+/// `notify_file` is where the notify rooms are saved.
+fn build(svc: Option<&Service>, cfg: Config, notify_file: PathBuf) -> Result<Option<Qbittorrent>> {
     let Some(svc) = svc else { return Ok(None) };
     if let Some(bad) = cfg
         .notify_rooms
@@ -924,6 +1140,7 @@ fn build(svc: Option<&Service>, cfg: Config) -> Result<Option<Qbittorrent>> {
         (None, None) => None,
         _ => bail!("[plugins.qbittorrent] username and password_file go together"),
     };
+    let notify = NotifyRooms::load(notify_file, &cfg.notify_rooms)?;
     Ok(Some(Qbittorrent {
         client: Arc::new(Client {
             svc: svc.clone(),
@@ -931,6 +1148,7 @@ fn build(svc: Option<&Service>, cfg: Config) -> Result<Option<Qbittorrent>> {
             cookie: Mutex::new(None),
         }),
         cfg,
+        notify: Arc::new(notify),
         requests: Arc::default(),
         watching: Default::default(),
     }))
@@ -940,8 +1158,13 @@ pub fn load(setup: &Setup) -> Result<Option<Arc<dyn Plugin>>> {
     if setup.services.get("qbittorrent").is_none() {
         return Ok(None);
     }
-    Ok(build(setup.services.get("qbittorrent"), setup.parse()?)?
-        .map(|p| Arc::new(p) as Arc<dyn Plugin>))
+    let notify_file = setup.config.matrix.data_dir.join(NOTIFY_FILE);
+    Ok(build(
+        setup.services.get("qbittorrent"),
+        setup.parse()?,
+        notify_file,
+    )?
+    .map(|p| Arc::new(p) as Arc<dyn Plugin>))
 }
 
 #[async_trait]
@@ -956,10 +1179,10 @@ impl Plugin for Qbittorrent {
                 .alias("torrents")
                 .alias("qbit"),
             CommandSpec::new(
-                "torrent",
+                "torrent add",
                 "Add a magnet link or .torrent file to qBittorrent; I reply when it's downloaded",
             )
-            .alias("magnet")
+            .alias("ta")
             // the link comes first so positional words never land in `category`
             .tail(
                 Param::string(
@@ -973,18 +1196,50 @@ impl Plugin for Qbittorrent {
         if self.cfg.admin_only {
             specs = specs.into_iter().map(CommandSpec::admin_only).collect();
         }
+        let room = || {
+            Param::string(
+                "room",
+                "room id (!abc) or alias (#name:server); this room when left out",
+            )
+            .optional()
+        };
+        specs.extend([
+            CommandSpec::new(
+                "torrent notify add",
+                "Announce finished torrents in a room (this one by default)",
+            )
+            .alias("tna")
+            .param(room())
+            .admin_only(),
+            CommandSpec::new(
+                "torrent notify remove",
+                "Stop announcing finished torrents in a room (this one by default)",
+            )
+            .alias("tnr")
+            .param(room())
+            .admin_only(),
+            CommandSpec::new(
+                "torrent notify list",
+                "List the rooms finished torrents are announced in",
+            )
+            .alias("tnl")
+            .admin_only(),
+        ]);
         specs
     }
 
     async fn on_command(&self, ctx: &Ctx, inv: &Invocation) -> Result<()> {
         match inv.command.as_str() {
-            "torrent" => self.torrent(ctx, inv).await,
+            "torrent add" => self.torrent(ctx, inv).await,
+            "torrent notify add" => self.notify_add(ctx, inv).await,
+            "torrent notify remove" => self.notify_remove(ctx, inv).await,
+            "torrent notify list" => self.notify_list(ctx).await,
             _ => self.downloads(ctx).await,
         }
     }
 
     async fn start(&self, bot: &Bot) -> Result<()> {
-        if !self.cfg.notify_rooms.is_empty() {
+        if !self.notify.is_empty() {
             self.ensure_watching(bot);
         }
         Ok(())
@@ -1171,16 +1426,18 @@ mod tests {
     fn config_checks() {
         let svc = service("http://127.0.0.1:1", None);
         let cfg = |s: &str| toml::from_str::<Config>(s).unwrap();
-        assert!(build(None, Config::default()).unwrap().is_none());
+        let file = || PathBuf::from("/nonexistent/meowbot-test/notify.json");
+        assert!(build(None, Config::default(), file()).unwrap().is_none());
         assert!(
             build(
                 Some(&svc),
-                cfg("notify_rooms = [\"!abc:meowcloud.net\", \"!abc\", \"#alias:x\"]")
+                cfg("notify_rooms = [\"!abc:meowcloud.net\", \"!abc\", \"#alias:x\"]"),
+                file()
             )
             .is_ok()
         );
-        assert!(build(Some(&svc), cfg("notify_rooms = [\"abc\"]")).is_err());
-        assert!(build(Some(&svc), cfg("username = \"admin\"")).is_err());
+        assert!(build(Some(&svc), cfg("notify_rooms = [\"abc\"]"), file()).is_err());
+        assert!(build(Some(&svc), cfg("username = \"admin\""), file()).is_err());
         assert!(toml::from_str::<Config>("typo = 1").is_err());
     }
 
@@ -1272,28 +1529,106 @@ mod tests {
         let p = build(
             Some(&service("http://127.0.0.1:1", None)),
             Config::default(),
+            PathBuf::from("/nonexistent/meowbot-test/notify.json"),
         )
         .unwrap()
         .unwrap();
         let cmds = crate::command::Commands::new(p.commands());
         let prefixes = ["!".to_owned()];
         let inv = cmds
-            .parse_text("!torrent magnet:?xt=urn:btih:abc&dn=x", &prefixes)
+            .parse_text("!torrent add magnet:?xt=urn:btih:abc&dn=x", &prefixes)
             .unwrap();
+        assert_eq!(inv.command, "torrent add");
         assert_eq!(inv.args.str("link"), Some("magnet:?xt=urn:btih:abc&dn=x"));
         assert_eq!(inv.args.str("category"), None);
         let inv = cmds
-            .parse_text(
-                "!torrent --category=radarr magnet:?xt=urn:btih:abc",
-                &prefixes,
-            )
+            .parse_text("!ta --category=radarr magnet:?xt=urn:btih:abc", &prefixes)
             .unwrap();
         assert_eq!(inv.args.str("category"), Some("radarr"));
         assert_eq!(inv.args.str("link"), Some("magnet:?xt=urn:btih:abc"));
         let inv = cmds
-            .parse_text("!torrent --category=radarr", &prefixes)
+            .parse_text("!torrent add --category=radarr", &prefixes)
             .unwrap();
         assert_eq!(inv.args.str("link"), None);
+        assert!(matches!(
+            cmds.parse_text("!magnet magnet:?xt=urn:btih:abc", &prefixes),
+            Err(crate::command::ParseError::Unknown(_))
+        ));
+
+        // the notify commands by name and by alias, with and without a room
+        for text in ["!torrent notify add", "!tna"] {
+            let inv = cmds.parse_text(text, &prefixes).unwrap();
+            assert_eq!(inv.command, "torrent notify add");
+            assert_eq!(inv.args.str("room"), None);
+        }
+        for text in ["!torrent notify remove !abc:x", "!tnr !abc:x"] {
+            let inv = cmds.parse_text(text, &prefixes).unwrap();
+            assert_eq!(inv.command, "torrent notify remove");
+            assert_eq!(inv.args.str("room"), Some("!abc:x"));
+        }
+        for text in ["!torrent notify list", "!tnl"] {
+            let inv = cmds.parse_text(text, &prefixes).unwrap();
+            assert_eq!(inv.command, "torrent notify list");
+        }
+        assert!(cmds.parse_text("!tnl !abc:x", &prefixes).is_err());
+        // every command has a one word alias, which clients complete better
+        for spec in cmds.specs() {
+            assert!(
+                !spec.name.contains(' ') || spec.aliases.iter().any(|a| !a.contains(' ')),
+                "{}",
+                spec.name
+            );
+        }
+        // the notify commands are always admin only, the rest follow admin_only
+        for admin_only in [true, false] {
+            let p = build(
+                Some(&service("http://127.0.0.1:1", None)),
+                Config {
+                    admin_only,
+                    ..Config::default()
+                },
+                PathBuf::from("/nonexistent/meowbot-test/notify.json"),
+            )
+            .unwrap()
+            .unwrap();
+            for spec in p.commands() {
+                let expected = admin_only || spec.name.starts_with("torrent notify");
+                assert_eq!(spec.admin_only, expected, "{}", spec.name);
+            }
+        }
+    }
+
+    #[test]
+    fn notify_rooms_are_saved() {
+        let dir = std::env::temp_dir().join(format!("meowbot-notify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("rooms.json");
+        // nothing saved yet: the config seeds the list, and isn't written
+        let n = NotifyRooms::load(path.clone(), &["!seed".to_owned()]).unwrap();
+        assert_eq!(n.list(), ["!seed"]);
+        assert!(!path.exists());
+        assert!(n.add("!abc:x").unwrap());
+        assert!(!n.add("!abc").unwrap(), "the same room without its server");
+        assert!(n.add("#media:x").unwrap());
+        // a restart reads the saved list and ignores the seed
+        let n = NotifyRooms::load(path.clone(), &["!other".to_owned()]).unwrap();
+        assert_eq!(n.list(), ["!seed", "!abc:x", "#media:x"]);
+        assert_eq!(n.remove(|e| same_entry(e, "!abc")).unwrap(), ["!abc:x"]);
+        assert!(n.remove(|e| same_entry(e, "!nope")).unwrap().is_empty());
+        assert_eq!(n.remove(|e| e == "!seed").unwrap(), ["!seed"]);
+        let n = NotifyRooms::load(path.clone(), &[]).unwrap();
+        assert_eq!(n.list(), ["#media:x"]);
+        n.remove(|_| true).unwrap();
+        // emptied on purpose: stays empty, not seeded again
+        let n = NotifyRooms::load(path, &["!seed".to_owned()]).unwrap();
+        assert!(n.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(check_room("!abc").is_ok());
+        assert!(check_room(" #media:x ").is_ok());
+        assert!(check_room("#media").is_err());
+        assert!(check_room("abc").is_err());
+        assert!(check_room("!").is_err());
     }
 
     #[test]
