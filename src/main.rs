@@ -3,10 +3,14 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
+use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // matrix-sdk uses rustls' aws-lc-rs backend and LiveKit's websocket
+    // stack pulls in ring; with both compiled in rustls refuses to guess.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
@@ -22,10 +26,17 @@ async fn main() -> Result<()> {
     let config = meowbot::config::Config::load(&path)?;
 
     let (bot, paths) = meowbot::bot::Bot::new(config).await?;
+    let mut sigterm = signal(SignalKind::terminate())?;
     tokio::select! {
-        r = bot.run(paths) => r,
+        r = bot.clone().run(paths) => r,
         _ = tokio::signal::ctrl_c() => {
             tracing::info!("shutting down");
+            bot.shutdown().await;
+            Ok(())
+        }
+        _ = sigterm.recv() => {
+            tracing::info!("terminated, shutting down");
+            bot.shutdown().await;
             Ok(())
         }
     }

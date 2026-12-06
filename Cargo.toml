@@ -4,6 +4,12 @@ version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 
+[features]
+default = ["music"]
+# the `music` plugin: streams Navidrome into Element Call calls. Pulls in
+# LiveKit and a prebuilt libwebrtc, so it is the heavy part of the build.
+music = ["dep:livekit", "matrix-sdk/experimental-send-custom-to-device"]
+
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
@@ -14,6 +20,8 @@ futures-util = "0.3"
 matrix-sdk-crypto = { version = "0.20", default-features = false }
 matrix-sdk = { version = "0.20", default-features = false, features = ["e2e-encryption", "automatic-room-key-forwarding", "bundled-sqlite", "rustls-aws-lc-rs", "markdown"] }
 rand = "0.9"
+livekit = { version = "0.12", optional = true, features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 ruma = { version = "0.18", features = ["unstable-msc3381"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
@@ -25,6 +33,12 @@ toml = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
+
+# Locally patched livekit: stereo, full-band Opus publishing (see
+# vendor/livekit/src/lib.rs `music_patch` and vendor/livekit-stereo.patch).
+# Upstream only does mono VoIP mode, which ruins music.
+[patch.crates-io]
+livekit = { path = "vendor/livekit" }
 
 [lints.rust]
 # Emitted by ruma's EventContent derive.

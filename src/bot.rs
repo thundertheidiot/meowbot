@@ -208,6 +208,18 @@ impl Bot {
         matches_list(&self.config().bot.admins, user.as_str())
     }
 
+    /// Let every plugin clean up before the process exits.
+    pub async fn shutdown(&self) {
+        for p in &self.0.plugins {
+            if tokio::time::timeout(Duration::from_secs(10), p.stop())
+                .await
+                .is_err()
+            {
+                warn!(plugin = p.name(), "stop timed out");
+            }
+        }
+    }
+
     /// Sync forever.
     pub async fn run(self, paths: Paths) -> Result<()> {
         let client = self.client().clone();

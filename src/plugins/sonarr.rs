@@ -40,6 +40,7 @@ impl Kind for Sonarr {
     const LOOKUP_PATH: &'static str = "api/v3/series/lookup";
     const ADD_PATH: &'static str = "api/v3/series";
     const UPSTREAM: &'static str = "skyhook.sonarr.tv";
+    const PAGE_PATH: &'static str = "series";
     const EXTRA_KEYS: &'static [&'static str] = &["monitor", "season_folder", "anime_root_folder"];
 
     fn params() -> Vec<Param> {
@@ -172,7 +173,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::plugins::arr::{add_body, label, parse_items, tests::service};
+    use crate::plugins::arr::{add_body, label, page_url, parse_items, tests::service};
 
     fn found() -> Vec<Item> {
         parse_items(json!([
@@ -203,6 +204,11 @@ mod tests {
         assert_eq!(
             Sonarr::link(&f[0]).as_deref(),
             Some("https://www.thetvdb.com/dereferrer/series/371980")
+        );
+        let web = url::Url::parse("https://sonarr.example/").unwrap();
+        assert_eq!(
+            page_url::<Sonarr>(&web, &f[0]).as_deref(),
+            Some("https://sonarr.example/series/severance")
         );
         assert_eq!(
             Sonarr::status(&f[1]),
