@@ -36,7 +36,7 @@ use async_trait::async_trait;
 use livekit::{
     e2ee::{
         E2eeOptions, EncryptionType,
-        key_provider::{KeyProvider, KeyProviderOptions},
+        key_provider::{KeyDerivationAlgorithm, KeyProvider, KeyProviderOptions},
     },
     prelude::{Room as LkRoom, RoomEvent, RoomOptions},
 };
@@ -498,20 +498,28 @@ impl Session {
         )
         .await
         {
-            Ok((lk_room, lk_events, player, player_events, keys)) => Ok(Self {
-                room,
-                rtc,
-                transport: creds.transport,
-                lk_room,
-                lk_events,
-                player,
-                player_events,
-                keys,
-                client,
-                announce: cfg.announce,
-                leave_when_alone: (cfg.leave_when_alone_secs > 0)
-                    .then(|| Duration::from_secs(cfg.leave_when_alone_secs)),
-            }),
+            Ok((lk_room, lk_events, player, player_events, keys)) => {
+                if encrypted {
+                    rtc.check_identity(
+                        &creds.transport,
+                        lk_room.local_participant().identity().as_str(),
+                    );
+                }
+                Ok(Self {
+                    room,
+                    rtc,
+                    transport: creds.transport,
+                    lk_room,
+                    lk_events,
+                    player,
+                    player_events,
+                    keys,
+                    client,
+                    announce: cfg.announce,
+                    leave_when_alone: (cfg.leave_when_alone_secs > 0)
+                        .then(|| Duration::from_secs(cfg.leave_when_alone_secs)),
+                })
+            }
             Err(e) => {
                 if let Err(e) = rtc.leave_call(&room).await {
                     warn!("leaving the call failed: {e:#}");
@@ -541,6 +549,10 @@ impl Session {
         let key_provider = encrypted.then(|| {
             KeyProvider::new(KeyProviderOptions {
                 key_ring_size: rtc::KEY_RING_SIZE,
+                // Element Call imports media keys as HKDF key material;
+                // LiveKit's default PBKDF2 derives a different AES key, so
+                // receivers would silently fail to decrypt our audio
+                key_derivation_algorithm: KeyDerivationAlgorithm::HKDF,
                 ..Default::default()
             })
         });
@@ -600,6 +612,9 @@ impl Session {
                         break Some(format!("disconnected from the call ({reason:?})"));
                     }
                     None => break Some("the call connection closed".to_owned()),
+                    Some(RoomEvent::E2eeStateChanged { participant, state }) => {
+                        info!(room = %room_id, participant = %participant.identity(), ?state, "media encryption state changed");
+                    }
                     _ => {}
                 },
                 _ = tick.tick() => {
