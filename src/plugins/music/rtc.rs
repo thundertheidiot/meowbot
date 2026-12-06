@@ -11,9 +11,10 @@
 //! Every member picks a random key, publishes with it, and sends it to each
 //! other member's device in an Olm encrypted to-device message
 //! (`io.element.call.encryption_keys`); receivers ignore keys that came in
-//! the clear. The key goes through LiveKit's PBKDF2 derivation (salt
+//! the clear. The key goes through LiveKit's HKDF derivation (salt
 //! `LKFrameEncryptionKey`) on both ends, so the raw bytes are what we hand
-//! the LiveKit key provider. We only publish, so we never need anyone
+//! the LiveKit key provider (which must be set to HKDF, not its PBKDF2
+//! default). We only publish, so we never need anyone
 //! else's key, only to give ours to everyone in the call.
 
 use std::{
@@ -208,6 +209,37 @@ impl Rtc {
     /// transports.
     pub fn member_id(&self) -> String {
         member_id(&self.client)
+    }
+
+    /// Log our LiveKit identity next to what receivers will file our key
+    /// under, warning when it matches none of them.
+    pub fn check_identity(&self, transport: &Transport, identity: &str) {
+        let user = self
+            .client
+            .user_id()
+            .map(|u| u.as_str())
+            .unwrap_or_default();
+        let member = self.member_id();
+        let hashed = expected_hashed_identity(user, &member);
+        let mut expected = Vec::new();
+        if transport.url.is_some() {
+            expected.push(hashed.clone());
+        }
+        if transport.livekit_service_url.is_some() {
+            expected.push(member.clone());
+        }
+        if expected.iter().any(|e| e == identity) {
+            info!(
+                identity,
+                ?expected,
+                "LiveKit identity matches what call members expect"
+            );
+        } else {
+            warn!(
+                identity, ?expected, hashed, legacy = %member,
+                "LiveKit identity differs from what call members will file our media key under; they won't be able to decrypt us"
+            );
+        }
     }
 
     async fn get_json(&self, url: &str) -> Result<Value> {
@@ -426,7 +458,16 @@ impl Rtc {
             .await?;
         let svc = svc.trim_end_matches('/');
 
+        // `/sfu/get` first: it's the only endpoint that gives us the plain
+        // `user:device` identity, which is what receivers file our media key
+        // under for a `livekit_service_url` transport. `/get_token` hashes
+        // the identity (fine for subscribers, but nobody would decrypt us),
+        // so it's only a fallback for services without `/sfu/get`.
         let attempts = [
+            (
+                format!("{svc}/sfu/get"),
+                json!({ "room": room.room_id(), "openid_token": openid, "device_id": device }),
+            ),
             (
                 format!("{svc}/get_token"),
                 json!({
@@ -439,10 +480,6 @@ impl Rtc {
                         "claimed_device_id": device,
                     },
                 }),
-            ),
-            (
-                format!("{svc}/sfu/get"),
-                json!({ "room": room.room_id(), "openid_token": openid, "device_id": device }),
             ),
         ];
         let mut last = anyhow!("unreachable");
@@ -729,12 +766,22 @@ impl KeyShare {
                 warn!(user = %m.user_id, device = %m.device_id, "couldn't encrypt the media key for call member");
                 self.failed.insert(id, tokio::time::Instant::now());
             } else {
-                debug!(user = %m.user_id, device = %m.device_id, index = self.index, "sent media key");
+                info!(user = %m.user_id, device = %m.device_id, index = self.index, "sent media key");
                 self.failed.remove(&id);
                 self.shared.insert(m.clone());
             }
         }
     }
+}
+
+/// The LiveKit identity current matrix-js-sdk clients expect for a member
+/// whose transport has a `url` (MSC4195): unpadded base64 of
+/// sha256(`["@user:server", member_id]`). Receivers file our media key under
+/// this; if the SFU gave us anything else they can't decrypt us.
+pub fn expected_hashed_identity(user_id: &str, member_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let json = serde_json::to_vec(&[user_id, member_id]).unwrap_or_default();
+    base64::engine::general_purpose::STANDARD_NO_PAD.encode(Sha256::digest(json))
 }
 
 fn new_key() -> Vec<u8> {
