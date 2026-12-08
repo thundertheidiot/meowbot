@@ -48,14 +48,63 @@ pub enum PlayerCommand {
     Clear,
     /// 0.0 ..= 2.0, applied in software so it takes effect immediately.
     SetVolume(f32),
+    SetRepeat(Repeat),
+    /// Pick each next song at random from the queue.
+    SetShuffle(bool),
     Shutdown,
+}
+
+/// What happens to a song once it has played.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Repeat {
+    /// It's gone.
+    #[default]
+    Off,
+    /// It goes to the back of the queue (skipped songs too).
+    All,
+    /// It plays again, until skipped.
+    One,
+}
+
+impl Repeat {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "off" => Some(Self::Off),
+            "all" => Some(Self::All),
+            "one" => Some(Self::One),
+            _ => None,
+        }
+    }
+
+    /// The mode after this one when toggling: off → all → one → off.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::All,
+            Self::All => Self::One,
+            Self::One => Self::Off,
+        }
+    }
+}
+
+impl std::fmt::Display for Repeat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Off => "off",
+            Self::All => "all",
+            Self::One => "one",
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Status {
     pub now_playing: Option<Song>,
+    /// In the order they are queued; with shuffle on, only the first is
+    /// sure to play next (if it was already picked).
     pub queue: Vec<Song>,
     pub volume: f32,
+    pub repeat: Repeat,
+    pub shuffle: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -151,8 +200,9 @@ pub async fn spawn(
         ffmpeg: opts.ffmpeg,
         events: ev_tx,
         status: status_tx,
-        queue: VecDeque::new(),
+        queue: Queue::default(),
         volume: opts.volume,
+        repeat: Repeat::Off,
         prefetched: None,
         playhead: None,
     };
@@ -173,8 +223,9 @@ struct Player {
     ffmpeg: String,
     events: mpsc::UnboundedSender<PlayerEvent>,
     status: watch::Sender<Status>,
-    queue: VecDeque<Song>,
+    queue: Queue,
     volume: f32,
+    repeat: Repeat,
     /// Decoder already started for the song expected to play next.
     prefetched: Option<Decoder>,
     /// When the audio handed to the LiveKit source runs out, if it's
@@ -193,21 +244,21 @@ impl Player {
     fn publish_status(&self, now_playing: Option<&Song>) {
         self.status.send_replace(Status {
             now_playing: now_playing.cloned(),
-            queue: self.queue.iter().cloned().collect(),
+            queue: self.queue.songs.iter().cloned().collect(),
             volume: self.volume,
+            repeat: self.repeat,
+            shuffle: self.queue.shuffle,
         });
     }
 
     fn handle(&mut self, cmd: PlayerCommand) -> Flow {
         match cmd {
             PlayerCommand::Enqueue(songs) => {
-                self.queue.extend(songs);
+                self.queue.songs.extend(songs);
                 Flow::Continue
             }
             PlayerCommand::PlayNow(songs) => {
-                for s in songs.into_iter().rev() {
-                    self.queue.push_front(s);
-                }
+                self.queue.push_front(songs);
                 Flow::Stop
             }
             PlayerCommand::Skip => Flow::Stop,
@@ -217,6 +268,14 @@ impl Player {
             }
             PlayerCommand::SetVolume(v) => {
                 self.volume = v.clamp(0.0, 2.0);
+                Flow::Continue
+            }
+            PlayerCommand::SetRepeat(r) => {
+                self.repeat = r;
+                Flow::Continue
+            }
+            PlayerCommand::SetShuffle(on) => {
+                self.queue.set_shuffle(on);
                 Flow::Continue
             }
             PlayerCommand::Shutdown => Flow::Shutdown,
@@ -254,7 +313,7 @@ impl Player {
 
     async fn run(mut self) {
         loop {
-            let Some(song) = self.queue.pop_front() else {
+            let Some(song) = self.queue.pop() else {
                 self.prefetched = None;
                 self.playhead = None;
                 self.publish_status(None);
@@ -267,7 +326,8 @@ impl Player {
                     if let Flow::Shutdown = self.handle(cmd) {
                         return;
                     }
-                    if !self.queue.is_empty() {
+                    self.publish_status(None);
+                    if !self.queue.songs.is_empty() {
                         break;
                     }
                 }
@@ -296,14 +356,22 @@ impl Player {
                         let r = r.unwrap_or_else(|_| Err("decoder task died".into()));
                         // Decoding finished with seconds still buffered:
                         // warm up the next song now.
-                        if r.is_ok()
-                            && let Some(next) = self.queue.front() {
+                        if r.is_ok() {
+                            let next = match self.repeat {
+                                Repeat::One => Some(&song),
+                                _ => self.queue.next().or(
+                                    // repeat all with nothing else queued
+                                    (self.repeat == Repeat::All).then_some(&song),
+                                ),
+                            };
+                            if let Some(next) = next {
                                 self.prefetched = Some(Decoder::start(
                                     &self.ffmpeg,
                                     next,
                                     &self.subsonic.stream_url(&next.id),
                                 ));
                             }
+                        }
                         result = Some(r);
                     }
                     f = dec.frames.recv() => {
@@ -350,7 +418,15 @@ impl Player {
                             .unwrap_or_else(|_| Err("decoder task died".into())),
                     };
                     match r {
-                        Ok(_) => info!("finished: {song} ({:.1}s)", played as f64 / 100.0),
+                        Ok(_) => {
+                            info!("finished: {song} ({:.1}s)", played as f64 / 100.0);
+                            match self.repeat {
+                                Repeat::Off => {}
+                                Repeat::All => self.queue.songs.push_back(song),
+                                Repeat::One => self.queue.push_front(vec![song]),
+                            }
+                        }
+                        // not repeated: it would most likely fail again
                         Err(e) => {
                             warn!("failed: {song}: {e}");
                             let _ = self.events.send(PlayerEvent::Error(song, e));
@@ -362,6 +438,10 @@ impl Player {
                     self.source.clear_buffer();
                     self.playhead = None;
                     info!("skipped: {song}");
+                    // skipping gets out of repeat one, but repeat all keeps it
+                    if self.repeat == Repeat::All {
+                        self.queue.songs.push_back(song);
+                    }
                 }
                 Flow::Shutdown => {
                     self.source.clear_buffer();
@@ -370,6 +450,55 @@ impl Player {
                 }
             }
         }
+    }
+}
+
+/// The songs waiting to play. With shuffle on, the next song is drawn at
+/// random, and fixed at the front once drawn (so it can be prefetched).
+#[derive(Default)]
+struct Queue {
+    songs: VecDeque<Song>,
+    shuffle: bool,
+    /// The front song is the one that plays next, even when shuffling.
+    front_fixed: bool,
+}
+
+impl Queue {
+    /// Songs that play next, in order, ahead of the rest.
+    fn push_front(&mut self, songs: Vec<Song>) {
+        let any = !songs.is_empty();
+        for s in songs.into_iter().rev() {
+            self.songs.push_front(s);
+        }
+        self.front_fixed |= any;
+    }
+
+    fn clear(&mut self) {
+        self.songs.clear();
+        self.front_fixed = false;
+    }
+
+    fn set_shuffle(&mut self, on: bool) {
+        self.shuffle = on;
+        self.front_fixed = false;
+    }
+
+    /// The song that plays next, drawing it now when shuffling.
+    fn next(&mut self) -> Option<&Song> {
+        if self.shuffle && !self.front_fixed && self.songs.len() > 1 {
+            let i = rand::random_range(0..self.songs.len());
+            if let Some(s) = self.songs.remove(i) {
+                self.songs.push_front(s);
+            }
+        }
+        self.front_fixed = !self.songs.is_empty();
+        self.songs.front()
+    }
+
+    fn pop(&mut self) -> Option<Song> {
+        self.next();
+        self.front_fixed = false;
+        self.songs.pop_front()
     }
 }
 
@@ -451,4 +580,54 @@ async fn decode(ffmpeg: &str, url: &str, tx: mpsc::Sender<Vec<i16>>) -> Result<u
         return Err(format!("ffmpeg failed: {status}"));
     }
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn song(id: &str) -> Song {
+        Song {
+            id: id.into(),
+            title: id.into(),
+            artist: None,
+            album: None,
+            duration: None,
+        }
+    }
+
+    fn ids(q: &Queue) -> Vec<&str> {
+        q.songs.iter().map(|s| s.id.as_str()).collect()
+    }
+
+    #[test]
+    fn shuffle_keeps_the_drawn_song_next() {
+        let mut q = Queue::default();
+        q.songs.extend(["a", "b", "c", "d"].map(song));
+        q.set_shuffle(true);
+        let next = q.next().unwrap().id.clone();
+        // asking again (prefetch, then pop) doesn't draw again
+        assert_eq!(q.next().unwrap().id, next);
+        assert_eq!(q.pop().unwrap().id, next);
+        assert_eq!(q.songs.len(), 3);
+    }
+
+    #[test]
+    fn play_now_beats_shuffle() {
+        let mut q = Queue::default();
+        q.songs.extend(["a", "b", "c"].map(song));
+        q.set_shuffle(true);
+        q.push_front(vec![song("x"), song("y")]);
+        assert_eq!(q.pop().unwrap().id, "x");
+        assert_eq!(ids(&q)[0], "y");
+    }
+
+    #[test]
+    fn unshuffled_plays_in_order() {
+        let mut q = Queue::default();
+        q.songs.extend(["a", "b"].map(song));
+        assert_eq!(q.pop().unwrap().id, "a");
+        assert_eq!(q.pop().unwrap().id, "b");
+        assert!(q.pop().is_none());
+    }
 }
