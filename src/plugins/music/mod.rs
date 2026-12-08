@@ -2,10 +2,13 @@
 //! MatrixRTC), in encrypted rooms too.
 //!
 //! `!play <query>` joins the room's call if the bot isn't in it yet and plays
-//! the best match right away; `!add` queues it instead, `!search` posts the
-//! matches as a poll to pick from and `!random [n]` queues random songs.
-//! `!skip`, `!clear`, `!np`, `!queue` and `!volume` do what they say and
-//! `!stop` leaves the call. The bot also leaves on its own when it has been
+//! the best match right away; `!add` queues it instead. The query is matched
+//! fuzzily (see [`search`]); when several different songs match about as
+//! well, a poll that only the asker can answer picks one. `!search` always
+//! asks when there is more than one match, and `!random [n]` queues random
+//! songs. `!repeat [off|all|one]` and `!shuffle [on|off]` set (or toggle) how
+//! the queue plays. `!skip`, `!clear`, `!np`, `!queue` and `!volume` do what
+//! they say and `!stop` leaves the call. The bot also leaves on its own when it has been
 //! alone in the call for `leave_when_alone_secs`.
 //!
 //! Each room's call is a [`Session`]: a MatrixRTC membership (see [`rtc`]),
@@ -19,6 +22,7 @@
 
 mod player;
 mod rtc;
+mod search;
 mod subsonic;
 
 use std::{
@@ -49,7 +53,7 @@ use tokio::sync::{Mutex, oneshot};
 use tracing::{info, warn};
 
 use self::{
-    player::{PlayerCommand, PlayerEvent, PlayerHandle, PlayerOpts},
+    player::{PlayerCommand, PlayerEvent, PlayerHandle, PlayerOpts, Repeat, Status},
     rtc::{KeyShare, Rtc},
     subsonic::{Song, Subsonic},
 };
@@ -58,7 +62,8 @@ use crate::{
     command::{CommandSpec, Invocation, Param},
     markdown::{code, escape},
     plugin::{Ctx, Plugin, Setup},
-    polls::{Answer, MAX_ANSWERS},
+    plugins::arr::offer,
+    polls::MAX_ANSWERS,
 };
 
 /// Most songs `!queue` lists.
@@ -89,9 +94,9 @@ pub struct Config {
     pub announce: bool,
     /// Leave the call after being alone in it this long; 0 = never.
     pub leave_when_alone_secs: u64,
-    /// Songs in a `!search` poll.
+    /// Songs in a song poll (1-19).
     pub max_results: usize,
-    /// Close a `!search` poll unanswered after this long.
+    /// Close a song poll unanswered after this long.
     pub poll_timeout_mins: u64,
     /// Default count for `!random`.
     pub random_count: usize,
@@ -140,14 +145,15 @@ pub fn load(setup: &Setup) -> Result<Option<Arc<dyn Plugin>>> {
             .to_owned(),
         (None, None) => bail!("[plugins.music] needs api_key_file (or api_key)"),
     };
-    if !(1..=MAX_ANSWERS).contains(&cfg.max_results) {
-        bail!("[plugins.music] max_results must be 1-{MAX_ANSWERS}");
+    // one answer of the poll is "none of these"
+    if !(1..MAX_ANSWERS).contains(&cfg.max_results) {
+        bail!("[plugins.music] max_results must be 1-{}", MAX_ANSWERS - 1);
     }
     Ok(Some(Arc::new(Music {
         subsonic: Arc::new(Subsonic::new(svc.clone(), api_key)),
-        cfg,
+        cfg: Arc::new(cfg),
         sessions: Arc::new(Mutex::new(HashMap::new())),
-        next_id: AtomicU64::new(0),
+        next_id: Arc::new(AtomicU64::new(0)),
     })))
 }
 
@@ -161,11 +167,13 @@ struct SessionHandle {
 
 type Sessions = Arc<Mutex<HashMap<OwnedRoomId, SessionHandle>>>;
 
+/// Cheap to clone, so a poll answered later can still reach the player.
+#[derive(Clone)]
 pub struct Music {
-    cfg: Config,
+    cfg: Arc<Config>,
     subsonic: Arc<Subsonic>,
     sessions: Sessions,
-    next_id: AtomicU64,
+    next_id: Arc<AtomicU64>,
 }
 
 impl Music {
@@ -225,13 +233,84 @@ impl Music {
             .map(|s| s.player.clone())
     }
 
-    async fn search_one(&self, query: &str) -> Result<Song> {
-        self.subsonic
-            .search(query, 1)
-            .await?
-            .into_iter()
-            .next()
-            .with_context(|| format!("no songs match {}", code(query)))
+    /// Play `song` now or queue it, joining the call if needed.
+    async fn take(&self, ctx: &Ctx, song: Song, now: bool) -> Result<()> {
+        let player = self.player(ctx).await?;
+        let text = format!(
+            "{} {}",
+            if now { "▶️ Playing" } else { "➕ Queued" },
+            escape(&song.to_string())
+        );
+        player.send(if now {
+            PlayerCommand::PlayNow(vec![song])
+        } else {
+            PlayerCommand::Enqueue(vec![song])
+        });
+        ctx.reply(text).await?;
+        Ok(())
+    }
+
+    /// `!play`, `!add` and `!search`: take the match if there is one clear
+    /// match, else let the sender pick in a poll.
+    async fn find(&self, ctx: &Ctx, query: &str, now: bool, always_ask: bool) -> Result<()> {
+        let results = search::search(&self.subsonic, query, self.cfg.max_results).await?;
+        let pick = if always_ask {
+            match results.as_slice() {
+                [only] => Some(&only.song),
+                _ => None,
+            }
+        } else {
+            search::clear_winner(&results)
+        };
+        if let Some(song) = pick {
+            return self.take(ctx, song.clone(), now).await;
+        }
+        if results.is_empty() {
+            bail!("no songs match {}", code(query));
+        }
+        let labels = results
+            .iter()
+            .map(|r| {
+                let album = r
+                    .song
+                    .album
+                    .as_deref()
+                    .map(|a| format!(" [{a}]"))
+                    .unwrap_or_default();
+                format!("{}{album}", r.song)
+            })
+            .collect();
+        let songs: Vec<Song> = results.into_iter().map(|r| r.song).collect();
+        let this = self.clone();
+        offer(
+            ctx,
+            &format!("Which song? ({query})"),
+            labels,
+            Duration::from_secs(self.cfg.poll_timeout_mins * 60),
+            move |ctx, i| async move {
+                let song = songs.get(i).cloned().context("no such song")?;
+                this.take(&ctx, song, now).await
+            },
+        )
+        .await
+    }
+}
+
+/// The repeat and shuffle modes, if any is on, like " (🔀 shuffle, 🔁 repeat all)".
+fn modes(st: &Status) -> String {
+    let mut on = Vec::new();
+    if st.shuffle {
+        on.push("🔀 shuffle".to_owned());
+    }
+    match st.repeat {
+        Repeat::Off => {}
+        Repeat::All => on.push("🔁 repeat all".to_owned()),
+        Repeat::One => on.push("🔂 repeat one".to_owned()),
+    }
+    if on.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", on.join(", "))
     }
 }
 
@@ -252,6 +331,11 @@ impl Plugin for Music {
                 .tail(Param::string("query", "Song to search for")),
             self.spec("search", "Search songs and pick one to queue in a poll")
                 .tail(Param::string("query", "Song to search for")),
+            self.spec("repeat", "Set or toggle repeat (off → all → one)")
+                .alias("loop")
+                .param(Param::choice("mode", &["off", "all", "one"], "Repeat mode").optional()),
+            self.spec("shuffle", "Set or toggle playing the queue in random order")
+                .param(Param::choice("state", &["on", "off"], "Shuffle on or off").optional()),
             self.spec("random", "Queue random songs").param(
                 Param::integer("count", "How many songs").default(self.cfg.random_count as i64),
             ),
@@ -269,61 +353,10 @@ impl Plugin for Music {
 
     async fn on_command(&self, ctx: &Ctx, inv: &Invocation) -> Result<()> {
         match inv.command.as_str() {
-            "play" | "add" => {
+            "play" | "add" | "search" => {
                 let query = inv.args.str("query").unwrap_or_default();
-                let song = self.search_one(query).await?;
-                let player = self.player(ctx).await?;
-                let now = inv.command == "play";
-                let text = format!(
-                    "{} {}",
-                    if now { "▶️ Playing" } else { "➕ Queued" },
-                    escape(&song.to_string())
-                );
-                player.send(if now {
-                    PlayerCommand::PlayNow(vec![song])
-                } else {
-                    PlayerCommand::Enqueue(vec![song])
-                });
-                ctx.reply(text).await?;
-            }
-            "search" => {
-                let query = inv.args.str("query").unwrap_or_default();
-                let songs = self.subsonic.search(query, self.cfg.max_results).await?;
-                if songs.is_empty() {
-                    bail!("no songs match {}", code(query));
-                }
-                let answers = songs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, s)| {
-                        let album = s
-                            .album
-                            .as_deref()
-                            .map(|a| format!(" [{a}]"))
-                            .unwrap_or_default();
-                        Answer::new(i.to_string(), format!("{s}{album}"))
-                    })
-                    .collect();
-                let poll = ctx
-                    .bot
-                    .polls()
-                    .ask(
-                        &ctx.room,
-                        &format!("Which song? ({query})"),
-                        answers,
-                        Some(ctx.sender.clone()),
-                    )
-                    .await?;
-                let timeout = Duration::from_secs(self.cfg.poll_timeout_mins * 60);
-                let Some(choice) = poll.choice(Some(timeout)).await else {
-                    return Ok(());
-                };
-                let Some(song) = choice.id.parse::<usize>().ok().and_then(|i| songs.get(i)) else {
-                    return Ok(());
-                };
-                let player = self.player(ctx).await?;
-                player.enqueue(vec![song.clone()]);
-                ctx.reply(format!("➕ Queued {}", escape(&song.to_string())))
+                let cmd = inv.command.as_str();
+                self.find(ctx, query, cmd == "play", cmd == "search")
                     .await?;
             }
             "random" => {
@@ -375,10 +408,39 @@ impl Plugin for Music {
                         player.send(PlayerCommand::Clear);
                         "🧹 Queue cleared".to_owned()
                     }
-                    "np" => match &player.status.borrow().now_playing {
-                        Some(s) => format!("🎵 {}", escape(&s.to_string())),
-                        None => "nothing is playing".to_owned(),
-                    },
+                    "repeat" => {
+                        let mode = match inv.args.str("mode").and_then(Repeat::parse) {
+                            Some(m) => m,
+                            None => player.status.borrow().repeat.next(),
+                        };
+                        player.send(PlayerCommand::SetRepeat(mode));
+                        match mode {
+                            Repeat::Off => "➡️ Repeat off",
+                            Repeat::All => "🔁 Repeating the queue",
+                            Repeat::One => "🔂 Repeating the current song",
+                        }
+                        .to_owned()
+                    }
+                    "shuffle" => {
+                        let on = match inv.args.str("state") {
+                            Some(s) => s == "on",
+                            None => !player.status.borrow().shuffle,
+                        };
+                        player.send(PlayerCommand::SetShuffle(on));
+                        if on {
+                            "🔀 Shuffle on"
+                        } else {
+                            "➡️ Shuffle off"
+                        }
+                        .to_owned()
+                    }
+                    "np" => {
+                        let st = player.status.borrow();
+                        match &st.now_playing {
+                            Some(s) => format!("🎵 {}{}", escape(&s.to_string()), modes(&st)),
+                            None => "nothing is playing".to_owned(),
+                        }
+                    }
                     "queue" => {
                         let st = player.status.borrow();
                         let mut out = match &st.now_playing {
@@ -387,8 +449,9 @@ impl Plugin for Music {
                         };
                         if st.queue.is_empty() {
                             out.push_str("the queue is empty");
+                            out.push_str(&modes(&st));
                         } else {
-                            out.push_str(&format!("**{} queued**\n", st.queue.len()));
+                            out.push_str(&format!("**{} queued**{}\n", st.queue.len(), modes(&st)));
                             for (i, s) in st.queue.iter().take(MAX_LISTED).enumerate() {
                                 out.push_str(&format!("\n{}. {}", i + 1, escape(&s.to_string())));
                             }

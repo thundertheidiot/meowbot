@@ -123,8 +123,10 @@ admin_only = true          # !downloads and !torrent add; !torrent notify is alw
 
 # Navidrome into the room's call (Element Call / MatrixRTC, encrypted rooms
 # too): `!play <query>` joins the call and plays the best match, `!add` queues
-# it, `!search` picks from a poll, `!random [n]`, `!skip`, `!clear`, `!np`,
-# `!queue`, `!volume [0-200]`, `!join`, and `!stop` leaves the call.
+# it; queries are matched fuzzily and when several songs fit, the asker picks
+# in a poll. `!search` always asks, `!random [n]`, `!repeat [off|all|one]`,
+# `!shuffle [on|off]`, `!skip`, `!clear`, `!np`, `!queue`, `!volume [0-200]`,
+# `!join`, and `!stop` leaves the call.
 # Needs ffmpeg in PATH (the nix package brings its own) and a MatrixRTC
 # backend (lk-jwt-service + LiveKit) on the homeserver.
 [services.navidrome]
@@ -137,7 +139,7 @@ bitrate = 128000            # Opus, stereo, bits/s (max 510000)
 volume = 100                # starting volume, 0-200
 announce = true             # "now playing" notices
 leave_when_alone_secs = 120 # leave after being alone in the call this long; 0 = never
-max_results = 10            # songs in a !search poll
+max_results = 10            # songs in a song poll, 1-19
 poll_timeout_mins = 15
 random_count = 10           # default for !random
 # red = false               # redundant audio; never used in encrypted rooms
