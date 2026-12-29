@@ -76,6 +76,7 @@
               fileset = pkgs.lib.fileset.unions [
                 ./Cargo.toml
                 ./Cargo.lock
+                ./crates
                 ./src
                 ./examples
                 ./vendor/livekit
@@ -94,21 +95,49 @@
             LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
             LK_CUSTOM_WEBRTC = webrtc pkgs;
           };
+          # Built in layers, so a commit only rebuilds what it touches: first
+          # the crates from Cargo.lock, then our crates that rarely change,
+          # with the bot itself still a stub, then the bot.
+          deps = craneLib.buildDepsOnly (
+            args // { buildPhaseCargoCommand = "cargoWithProfile build --locked"; }
+          );
+          libs = craneLib.mkCargoDerivation (
+            args
+            // {
+              pname = "meowbot-libs";
+              cargoArtifacts = deps;
+              cargoVendorDir = craneLib.vendorCargoDeps args;
+              src = craneLib.mkDummySrc (
+                args
+                // {
+                  extraDummyScript = ''
+                    rm -r $out/crates/matrix $out/vendor/livekit
+                    cp -r --no-preserve=mode ${./crates/matrix} $out/crates/matrix
+                    cp -r --no-preserve=mode ${./vendor/livekit} $out/vendor/livekit
+                  '';
+                }
+              );
+              buildPhaseCargoCommand = "cargoWithProfile build --locked";
+              doCheck = true;
+              checkPhaseCargoCommand = "cargoWithProfile test --locked --lib --bins --no-run";
+              doInstallCargoArtifacts = true;
+            }
+          );
         in
         {
           default = craneLib.buildPackage (
             args
             // {
-              # everything but our own crate; reused until Cargo.lock changes
-              cargoArtifacts = craneLib.buildDepsOnly (
-                args // { buildPhaseCargoCommand = "cargoWithProfile build --locked"; }
-              );
+              cargoArtifacts = libs;
               # the music plugin decodes songs with ffmpeg
               postInstall = "wrapProgram $out/bin/meowbot --prefix PATH : ${
                 pkgs.lib.makeBinPath [ pkgs.ffmpeg-headless ]
               }";
               # the live MeTube test is #[ignore]d, everything else is offline
               doCheck = true;
+              # not the examples: they're for development, and the tester
+              # compiles matrix-sdk all over again
+              cargoTestExtraArgs = "--lib --bins";
               meta = {
                 mainProgram = "meowbot";
                 license = pkgs.lib.licenses.agpl3Plus;
