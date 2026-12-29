@@ -37,6 +37,7 @@ use std::{
 
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
+use futures_util::future::{BoxFuture, FutureExt};
 use livekit::{
     e2ee::{
         E2eeOptions, EncryptionType,
@@ -197,31 +198,62 @@ impl Music {
             sessions.remove(&room_id);
         }
         let reaction = ctx.react("📞").await.ok();
-        let started = Session::start(
-            ctx.bot.client().clone(),
-            ctx.room.clone(),
-            &self.cfg,
-            self.subsonic.clone(),
-        )
-        .await;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let started = self.launch(ctx, id).await;
         if let Some(r) = reaction {
             let _ = ctx.redact(&r).await;
         }
         let session = started?;
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let player = session.player.clone();
-        let (stop, stop_rx) = oneshot::channel();
-        let task = tokio::spawn(session.run(stop_rx, self.sessions.clone(), id));
-        sessions.insert(
-            room_id,
-            SessionHandle {
-                id,
-                player: player.clone(),
-                stop: Some(stop),
-                task,
-            },
-        );
+        sessions.insert(room_id, session);
         Ok(player)
+    }
+
+    /// Join the call and run the session. Boxed so the session's huge future
+    /// stays out of the commands' futures (see [`crate::erased`]). The caller
+    /// holds `sessions`, so the session can't remove itself before it's added.
+    fn launch(&self, ctx: &Ctx, id: u64) -> BoxFuture<'static, Result<SessionHandle>> {
+        let client = ctx.bot.client().clone();
+        let room = Room::clone(&ctx.room);
+        let (cfg, subsonic) = (self.cfg.clone(), self.subsonic.clone());
+        let sessions = self.sessions.clone();
+        async move {
+            let session = Session::start(client, room, &cfg, subsonic).await?;
+            let player = session.player.clone();
+            let (stop, stop_rx) = oneshot::channel();
+            Ok(SessionHandle {
+                id,
+                player,
+                stop: Some(stop),
+                task: tokio::spawn(session.run(stop_rx, sessions, id)),
+            })
+        }
+        .boxed()
+    }
+
+    /// Leave calls we are still shown in after a run that ended without
+    /// leaving (crash, kill); that would last until the membership expires.
+    fn leave_stale_calls(&self, bot: &Bot) {
+        let client = bot.client().clone();
+        let subsonic = self.subsonic.clone();
+        let sessions = self.sessions.clone();
+        tokio::spawn(async move {
+            for room in client.joined_rooms() {
+                // held so a `!play` can't join this call meanwhile
+                let sessions = sessions.lock().await;
+                if !sessions.contains_key(room.room_id())
+                    && rtc::has_stale_membership(&client, &room).await
+                {
+                    info!(room = %room.room_id(), "leaving a call left over from the last run");
+                    if let Err(e) = rtc::leave_call(&client, &room).await {
+                        warn!(room = %room.room_id(), "leaving stale call failed: {e:#}");
+                    }
+                }
+            }
+            if let Err(e) = subsonic.ping().await {
+                warn!("Navidrome isn't answering: {e:#}");
+            }
+        });
     }
 
     /// The room's player if the bot is in its call.
@@ -481,28 +513,7 @@ impl Plugin for Music {
     }
 
     async fn start(&self, bot: &Bot) -> Result<()> {
-        // A membership left over from a run that ended without leaving
-        // (crash, kill) would show the bot in the call until it expires.
-        let client = bot.client().clone();
-        let subsonic = self.subsonic.clone();
-        let sessions = self.sessions.clone();
-        tokio::spawn(async move {
-            for room in client.joined_rooms() {
-                // held so a `!play` can't join this call meanwhile
-                let sessions = sessions.lock().await;
-                if !sessions.contains_key(room.room_id())
-                    && rtc::has_stale_membership(&client, &room).await
-                {
-                    info!(room = %room.room_id(), "leaving a call left over from the last run");
-                    if let Err(e) = rtc::leave_call(&client, &room).await {
-                        warn!(room = %room.room_id(), "leaving stale call failed: {e:#}");
-                    }
-                }
-            }
-            if let Err(e) = subsonic.ping().await {
-                warn!("Navidrome isn't answering: {e:#}");
-            }
-        });
+        self.leave_stale_calls(bot);
         Ok(())
     }
 

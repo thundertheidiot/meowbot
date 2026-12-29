@@ -138,10 +138,7 @@ fn parents<C>(relation: Option<Relation<C>>) -> Vec<OwnedEventId> {
 }
 
 pub(super) async fn end_poll(room: &Room, event: OwnedEventId, text: &str) {
-    if let Err(e) = room
-        .send(UnstablePollEndEventContent::new(text, event))
-        .await
-    {
+    if let Err(e) = crate::mx::send(room, UnstablePollEndEventContent::new(text, event)).await {
         warn!("notify: ending poll failed: {e}");
     }
 }

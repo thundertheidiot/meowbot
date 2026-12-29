@@ -26,13 +26,15 @@ use matrix_sdk::{
             unstable_response::OriginalSyncUnstablePollResponseEvent,
             unstable_start::{
                 NewUnstablePollStartEventContent, UnstablePollAnswer, UnstablePollAnswers,
-                UnstablePollStartContentBlock,
+                UnstablePollStartContentBlock, UnstablePollStartEventContent,
             },
         },
     },
 };
 use tokio::sync::oneshot;
 use tracing::warn;
+
+use crate::{erased::Erased, mx};
 
 /// How many open polls to remember; the oldest are forgotten first.
 const MAX_OPEN: usize = 64;
@@ -82,7 +84,7 @@ pub struct Polls {
 /// Post an MSC3381 poll without installing an in-memory waiter. The notify
 /// plugin tracks its polls alongside text replies across restarts.
 pub(crate) async fn send_poll(
-    room: &Room,
+    room: &Erased<Room>,
     question: &str,
     answers: &[Answer],
 ) -> Result<OwnedEventId> {
@@ -108,13 +110,13 @@ pub(crate) async fn send_poll(
         )
         .context("building the poll")?,
     );
-    let event = room
-        .send(NewUnstablePollStartEventContent::plain_text(
+    let event = mx::send(
+        room,
+        UnstablePollStartEventContent::from(NewUnstablePollStartEventContent::plain_text(
             fallback, block,
-        ))
-        .await?
-        .response
-        .event_id;
+        )),
+    )
+    .await?;
 
     Ok(event)
 }
@@ -123,7 +125,7 @@ impl Polls {
     /// Post a poll in `room`. With `voter`, only that user can close it.
     pub async fn ask(
         &self,
-        room: &Room,
+        room: &Erased<Room>,
         question: &str,
         answers: Vec<Answer>,
         voter: Option<OwnedUserId>,
@@ -206,12 +208,14 @@ impl Polls {
         ) else {
             return;
         };
-        if let Err(e) = room
-            .send(UnstablePollEndEventContent::new(
+        if let Err(e) = mx::send(
+            room,
+            UnstablePollEndEventContent::new(
                 format!("Poll closed: {}", answer.text),
                 event.clone(),
-            ))
-            .await
+            ),
+        )
+        .await
         {
             warn!("ending poll failed: {e:#}");
         }
@@ -226,7 +230,7 @@ impl Polls {
 /// A poll the bot posted, waiting for its answer.
 pub struct Poll {
     polls: Polls,
-    room: Room,
+    room: Erased<Room>,
     event: OwnedEventId,
     rx: oneshot::Receiver<Choice>,
 }
@@ -249,13 +253,11 @@ impl Poll {
             // answered just as the timeout hit
             return self.rx.try_recv().ok();
         }
-        if let Err(e) = self
-            .room
-            .send(UnstablePollEndEventContent::new(
-                "Poll expired",
-                self.event.clone(),
-            ))
-            .await
+        if let Err(e) = mx::send(
+            &self.room,
+            UnstablePollEndEventContent::new("Poll expired", self.event.clone()),
+        )
+        .await
         {
             warn!("ending expired poll failed: {e:#}");
         }

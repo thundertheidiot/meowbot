@@ -38,7 +38,7 @@ use async_trait::async_trait;
 use matrix_sdk::{
     Room, RoomState,
     ruma::{
-        OwnedRoomAliasId, OwnedRoomId,
+        OwnedRoomAliasId, OwnedRoomId, RoomId,
         events::room::{
             MediaSource,
             message::{
@@ -56,6 +56,7 @@ use super::arr::{human_size, truncate};
 use crate::{
     bot::Bot,
     command::{CommandSpec, Invocation, Param},
+    erased::Erased,
     markdown::{code, escape as escape_markdown},
     plugin::{Ctx, Plugin, Setup},
     services::Service,
@@ -703,21 +704,23 @@ pub fn room_candidates(entry: &str) -> Vec<&str> {
 }
 
 /// The joined room a configured id or alias names.
-async fn find_room(bot: &Bot, entry: &str) -> Option<Room> {
-    let client = bot.client();
+async fn find_room(bot: &Bot, entry: &str) -> Option<Erased<Room>> {
     if entry.starts_with('#') {
         let alias = OwnedRoomAliasId::try_from(entry).ok()?;
-        let id = client.resolve_room_alias(&alias).await.ok()?.room_id;
-        return client
-            .get_room(&id)
-            .filter(|r| r.state() == RoomState::Joined);
+        let id = crate::mx::resolve_alias(bot.client(), &alias).await.ok()?;
+        return joined_room(bot, &id);
     }
     room_candidates(entry).into_iter().find_map(|c| {
         let id = OwnedRoomId::try_from(c).ok()?;
-        client
-            .get_room(&id)
-            .filter(|r| r.state() == RoomState::Joined)
+        joined_room(bot, &id)
     })
+}
+
+fn joined_room(bot: &Bot, id: &RoomId) -> Option<Erased<Room>> {
+    bot.client()
+        .get_room(id)
+        .filter(|r| r.state() == RoomState::Joined)
+        .map(Erased::new)
 }
 
 /// Ask for changes forever; report finished `!torrent` torrents in their
@@ -768,9 +771,9 @@ async fn watch(
                         {
                             continue;
                         }
-                        if let Err(e) = room
-                            .send(RoomMessageEventContent::notice_markdown(&text))
-                            .await
+                        if let Err(e) =
+                            crate::mx::send(&room, RoomMessageEventContent::notice_markdown(&text))
+                                .await
                         {
                             warn!(room = %entry, "qbittorrent: announcing failed: {e:#}");
                         }
@@ -1002,7 +1005,7 @@ async fn replied_file(ctx: &Ctx) -> Result<Option<FileMessageEventContent>> {
             .deserialize_as_unchecked::<OriginalSyncRoomMessageEvent>()
             .ok()
     };
-    let command = message(ctx.room.event(&ctx.event_id, None).await?);
+    let command = message(crate::mx::event(&ctx.room, &ctx.event_id).await?);
     let target = match command.and_then(|c| c.content.relates_to) {
         Some(Relation::Reply(reply)) => reply.in_reply_to.event_id,
         // in a thread: the message replied to, else the thread's root
@@ -1012,7 +1015,7 @@ async fn replied_file(ctx: &Ctx) -> Result<Option<FileMessageEventContent>> {
         },
         _ => return Ok(None),
     };
-    let replied = message(ctx.room.event(&target, None).await?);
+    let replied = message(crate::mx::event(&ctx.room, &target).await?);
     match replied.map(|r| r.content.msgtype) {
         Some(MessageType::File(f)) => Ok(Some(f)),
         Some(_) => bail!("that message is not a file; reply to a .torrent file"),
@@ -1042,7 +1045,7 @@ async fn download_torrent(bot: &Bot, file: &FileMessageEventContent) -> Result<S
     {
         bail!("{} is too big for a .torrent file", code(&name));
     }
-    let bytes = download_capped(bot.client(), &file.source, MAX_TORRENT_BYTES)
+    let bytes = download_capped(bot, &file.source, MAX_TORRENT_BYTES)
         .await
         .context("downloading the file")?;
     if bytes.first() != Some(&b'd') {
@@ -1055,21 +1058,17 @@ async fn download_torrent(bot: &Bot, file: &FileMessageEventContent) -> Result<S
 /// bytes, and decrypt it when it is encrypted. matrix-sdk's own download
 /// reads the whole body whatever its size, and the size in the event is only
 /// what the sender claims.
-async fn download_capped(
-    client: &matrix_sdk::Client,
-    source: &MediaSource,
-    max: usize,
-) -> Result<Vec<u8>> {
+async fn download_capped(bot: &Bot, source: &MediaSource, max: usize) -> Result<Vec<u8>> {
     let uri = match source {
         MediaSource::Plain(uri) => uri,
         MediaSource::Encrypted(file) => &file.url,
     };
     let (server, media_id) = uri.parts().context("the file has a bad mxc:// URI")?;
-    let token = client.access_token().context("not logged in")?;
+    let token = bot.client().access_token().context("not logged in")?;
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(120))
         .build()?;
-    let homeserver = client.homeserver();
+    let homeserver = bot.client().homeserver();
     let authed = homeserver.join(&format!(
         "_matrix/client/v1/media/download/{server}/{media_id}"
     ))?;

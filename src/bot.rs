@@ -4,7 +4,11 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use anyhow::{Result, bail};
-use futures_util::{StreamExt, TryStreamExt, stream};
+use futures_util::{
+    StreamExt, TryStreamExt,
+    future::{BoxFuture, FutureExt},
+    stream,
+};
 use matrix_sdk::{
     Client, Room, RoomState,
     config::SyncSettings,
@@ -33,7 +37,9 @@ use crate::{
         Invocation, InvocationBlock, ParseError, Source,
     },
     config::{Config, matches_list},
+    erased::Erased,
     markdown::code,
+    mx,
     plugin::{Ctx, Plugin, Setup},
     polls::Polls,
     services::Services,
@@ -102,11 +108,18 @@ struct Inner {
 
 /// Cheap to clone handle to the running bot.
 #[derive(Clone)]
-pub struct Bot(Arc<Inner>);
+pub struct Bot(Erased<Inner>);
 
 impl Bot {
     /// Log in and load every enabled plugin from `plugins::PLUGINS`.
-    pub async fn new(config: Config) -> Result<(Self, Paths)> {
+    ///
+    /// Boxed, like [`run`](Self::run) and [`shutdown`](Self::shutdown), so
+    /// their code is compiled in this crate and not once more in the binary.
+    pub fn new(config: Config) -> BoxFuture<'static, Result<(Self, Paths)>> {
+        Self::load(config).boxed()
+    }
+
+    async fn load(config: Config) -> Result<(Self, Paths)> {
         let services = Services::from_config(&config.services)?;
         let (client, paths) = session::connect(&config).await?;
         let user_id = client.user_id().expect("logged in").to_owned();
@@ -156,7 +169,7 @@ impl Bot {
             }
         }
 
-        let bot = Self(Arc::new(Inner {
+        let bot = Self(Erased::new(Inner {
             client,
             config,
             services,
@@ -209,7 +222,11 @@ impl Bot {
     }
 
     /// Let every plugin clean up before the process exits.
-    pub async fn shutdown(&self) {
+    pub fn shutdown(&self) -> BoxFuture<'_, ()> {
+        self.stop_plugins().boxed()
+    }
+
+    async fn stop_plugins(&self) {
         for p in &self.0.plugins {
             if tokio::time::timeout(Duration::from_secs(10), p.stop())
                 .await
@@ -221,7 +238,11 @@ impl Bot {
     }
 
     /// Sync forever.
-    pub async fn run(self, paths: Paths) -> Result<()> {
+    pub fn run(self, paths: Paths) -> BoxFuture<'static, Result<()>> {
+        self.sync_forever(paths).boxed()
+    }
+
+    async fn sync_forever(self, paths: Paths) -> Result<()> {
         let client = self.client().clone();
 
         // Initial sync without handlers so we don't answer old messages.
@@ -384,7 +405,7 @@ impl Bot {
 
         let ctx = Ctx {
             bot: self.clone(),
-            room,
+            room: Erased::new(room),
             sender: ev.sender.clone(),
             event_id: ev.event_id.clone(),
             body: body.to_owned(),
@@ -440,9 +461,9 @@ impl Bot {
             structured = invocation.source == Source::Structured,
             "command"
         );
-        let _ = ctx.room.typing_notice(true).await;
+        let _ = mx::typing(&ctx.room, true).await;
         let result = plugin.on_command(ctx, &invocation).await;
-        let _ = ctx.room.typing_notice(false).await;
+        let _ = mx::typing(&ctx.room, false).await;
         if let Err(e) = result {
             warn!(plugin = plugin.name(), command = %invocation.command, "failed: {e:#}");
             let _ = ctx.reply(format!("⚠️ {e:#}")).await;

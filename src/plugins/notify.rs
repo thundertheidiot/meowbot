@@ -320,6 +320,7 @@ impl Server {
             .client()
             .get_room(&self.room)
             .filter(|room| room.state() == RoomState::Joined)
+            .map(crate::erased::Erased::new)
             .ok_or("the bot is not in the configured room")?;
         let prompt;
         let body = if let Some((_, allow_text)) = question {
@@ -340,12 +341,9 @@ impl Server {
             Some(replies) => Some(replies.publishing.lock().await),
             None => None,
         };
-        let event = room
-            .send(content)
+        let event = crate::mx::send(&room, content)
             .await
-            .map_err(|e| format!("sending failed: {e}"))?
-            .response
-            .event_id;
+            .map_err(|e| format!("sending failed: {e}"))?;
         let Some((replies, target)) = tracking else {
             return Ok("sent".into());
         };
@@ -359,7 +357,7 @@ impl Server {
             match send_poll(&room, message, &answers).await {
                 Ok(id) => Some(id),
                 Err(e) => {
-                    let _ = room.redact(&event, None, None).await;
+                    let _ = crate::mx::redact(&room, &event).await;
                     return Err(format!("sending poll failed: {e}"));
                 }
             }
@@ -384,7 +382,7 @@ impl Server {
                 if let Some(id) = poll {
                     end_poll(&room, id, "Unable to accept answers").await;
                 }
-                let _ = room.redact(&event, None, None).await;
+                let _ = crate::mx::redact(&room, &event).await;
                 return Err("failed to save reply routing".into());
             }
         }

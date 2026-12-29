@@ -28,6 +28,8 @@ use crate::{
     bot::Bot,
     command::{CommandSpec, Invocation},
     config::Config,
+    erased::Erased,
+    mx,
     services::Services,
 };
 
@@ -89,7 +91,7 @@ pub type Loader = fn(&Setup) -> Result<Option<Arc<dyn Plugin>>>;
 #[derive(Clone)]
 pub struct Ctx {
     pub bot: Bot,
-    pub room: Room,
+    pub room: Erased<Room>,
     pub sender: OwnedUserId,
     pub event_id: OwnedEventId,
     /// Plain text body of the message (the caption, for a file).
@@ -114,25 +116,25 @@ impl Ctx {
             ForwardThread::Yes,
             AddMentions::No,
         );
-        Ok(self.room.send(content).await?.response.event_id)
+        Ok(mx::send(&self.room, content).await?)
     }
 
     /// Send a markdown notice (not a reply).
     pub async fn notice(&self, markdown: impl AsRef<str>) -> Result<OwnedEventId> {
         let content = RoomMessageEventContent::notice_markdown(markdown.as_ref());
-        Ok(self.room.send(content).await?.response.event_id)
+        Ok(mx::send(&self.room, content).await?)
     }
 
     /// React to the triggering event, returning the reaction's id.
     pub async fn react(&self, key: &str) -> Result<OwnedEventId> {
         let content =
             ReactionEventContent::new(Annotation::new(self.event_id.clone(), key.to_owned()));
-        Ok(self.room.send(content).await?.response.event_id)
+        Ok(mx::send(&self.room, content).await?)
     }
 
     /// Remove an event the bot sent earlier (e.g. a progress reaction).
     pub async fn redact(&self, event_id: &OwnedEventId) -> Result<()> {
-        self.room.redact(event_id, None, None).await?;
+        mx::redact(&self.room, event_id).await?;
         Ok(())
     }
 }

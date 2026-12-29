@@ -35,6 +35,8 @@ use rand::RngCore;
 use serde_json::{Value, json};
 use tracing::{debug, info, warn};
 
+use crate::mx;
+
 pub const CALL_MEMBER_EVENT: &str = "org.matrix.msc3401.call.member";
 /// The to-device event carrying a media key to members with state event
 /// memberships.
@@ -153,10 +155,7 @@ pub async fn call_members(room: &Room, me: &Client) -> Result<Vec<Member>> {
     let (my_user, my_device) = (me.user_id(), me.device_id());
     let now = now_ms();
     let mut out = Vec::new();
-    for raw in room
-        .get_state_events(StateEventType::from(CALL_MEMBER_EVENT))
-        .await?
-    {
+    for raw in mx::state_events(room, StateEventType::from(CALL_MEMBER_EVENT)).await? {
         let RawAnySyncOrStrippedState::Sync(raw) = raw else {
             continue;
         };
@@ -324,10 +323,7 @@ impl Rtc {
         }
 
         if out.is_empty() {
-            for raw in room
-                .get_state_events(StateEventType::from(CALL_MEMBER_EVENT))
-                .await?
-            {
+            for raw in mx::state_events(room, StateEventType::from(CALL_MEMBER_EVENT)).await? {
                 let RawAnySyncOrStrippedState::Sync(raw) = raw else {
                     continue;
                 };
@@ -545,9 +541,14 @@ impl Rtc {
             "focus_active": { "type": "livekit", "focus_selection": "multi_sfu" },
             "foci_preferred": [transport.to_foci_json(room)],
         });
-        room.send_state_event_raw(CALL_MEMBER_EVENT, &state_key(&self.client, room), content)
-            .await
-            .context("sending call membership")?;
+        mx::send_state(
+            room,
+            CALL_MEMBER_EVENT,
+            state_key(&self.client, room),
+            content,
+        )
+        .await
+        .context("sending call membership")?;
         Ok(())
     }
 
@@ -585,19 +586,18 @@ fn state_key(client: &Client, room: &Room) -> String {
 
 /// An empty membership content means "left".
 pub async fn leave_call(client: &Client, room: &Room) -> Result<()> {
-    room.send_state_event_raw(CALL_MEMBER_EVENT, &state_key(client, room), json!({}))
-        .await?;
+    mx::send_state(room, CALL_MEMBER_EVENT, state_key(client, room), json!({})).await?;
     Ok(())
 }
 
 /// Whether the store still shows us in the room's call, e.g. after a crash.
 pub async fn has_stale_membership(client: &Client, room: &Room) -> bool {
-    let Ok(Some(RawAnySyncOrStrippedState::Sync(raw))) = room
-        .get_state_event(
-            StateEventType::from(CALL_MEMBER_EVENT),
-            &state_key(client, room),
-        )
-        .await
+    let Ok(Some(RawAnySyncOrStrippedState::Sync(raw))) = mx::state_event(
+        room,
+        StateEventType::from(CALL_MEMBER_EVENT),
+        state_key(client, room),
+    )
+    .await
     else {
         return false;
     };
