@@ -1,3 +1,8 @@
+[workspace]
+members = ["crates/matrix"]
+default-members = [".", "crates/matrix"]
+exclude = ["vendor"]
+
 [package]
 name = "meowbot"
 version = "0.1.0"
@@ -8,7 +13,7 @@ license = "AGPL-3.0-or-later"
 default = ["music"]
 # the `music` plugin: streams Navidrome into Element Call calls. Pulls in
 # LiveKit and a prebuilt libwebrtc, so it is the heavy part of the build.
-music = ["dep:livekit", "dep:strsim", "matrix-sdk/experimental-send-custom-to-device"]
+music = ["dep:livekit", "dep:strsim", "meowbot-matrix/to-device"]
 
 [dependencies]
 anyhow = "1"
@@ -16,6 +21,8 @@ async-trait = "0.1"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 futures-util = "0.3"
+# matrix-sdk calls, kept apart so they aren't recompiled with the bot
+meowbot-matrix = { path = "crates/matrix" }
 # only for AttachmentDecryptor, which matrix-sdk doesn't re-export; same
 # version as matrix-sdk's own, so nothing new gets built
 matrix-sdk-crypto = { version = "0.20", default-features = false }

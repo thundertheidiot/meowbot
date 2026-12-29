@@ -11,11 +11,10 @@
 pub mod bot;
 pub mod command;
 pub mod config;
-pub mod erased;
 pub mod markdown;
-pub mod mx;
 pub mod plugin;
 pub mod plugins;
 pub mod polls;
 pub mod services;
-pub mod session;
+
+pub use meowbot_matrix::{erased, mx, session};

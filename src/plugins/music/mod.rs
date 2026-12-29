@@ -62,6 +62,7 @@ use crate::{
     bot::Bot,
     command::{CommandSpec, Invocation, Param},
     markdown::{code, escape},
+    mx,
     plugin::{Ctx, Plugin, Setup},
     plugins::arr::offer,
     polls::MAX_ANSWERS,
@@ -554,11 +555,9 @@ impl Session {
         let mut rtc = Rtc::new(client.clone())?;
         let transports = rtc.discover_transports(&room).await?;
         let creds = rtc.get_credentials(&room, &transports).await?;
-        let encrypted = room
-            .latest_encryption_state()
+        let encrypted = mx::is_encrypted(&room)
             .await
-            .context("checking room encryption")?
-            .is_encrypted();
+            .context("checking room encryption")?;
         info!(room = %room.room_id(), sfu = %creds.sfu_url, encrypted, "joining call");
 
         rtc.join_call(&room, &creds.transport).await?;

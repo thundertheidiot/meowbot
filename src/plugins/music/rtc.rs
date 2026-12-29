@@ -30,7 +30,6 @@ use matrix_sdk::{
     deserialized_responses::RawAnySyncOrStrippedState,
     ruma::{OwnedDeviceId, OwnedUserId, events::StateEventType, serde::Raw},
 };
-use matrix_sdk_crypto::CollectStrategy;
 use rand::RngCore;
 use serde_json::{Value, json};
 use tracing::{debug, info, warn};
@@ -684,24 +683,9 @@ impl KeyShare {
     }
 
     async fn send(&mut self, to: &[Member]) {
-        let encryption = self.client.encryption();
         let mut devices = Vec::new();
         for m in to {
-            let mut device = encryption
-                .get_device(&m.user_id, &m.device_id)
-                .await
-                .ok()
-                .flatten();
-            if device.is_none() {
-                // a device we haven't seen yet: ask the server for the user's keys
-                let _ = encryption.get_user_devices(&m.user_id).await;
-                device = encryption
-                    .get_device(&m.user_id, &m.device_id)
-                    .await
-                    .ok()
-                    .flatten();
-            }
-            match device {
+            match mx::device(&self.client, &m.user_id, &m.device_id).await {
                 Some(d) => devices.push((m, d)),
                 None => {
                     warn!(user = %m.user_id, device = %m.device_id, "no keys for call member's device, can't send it the media key");
@@ -739,16 +723,9 @@ impl KeyShare {
                 return;
             }
         };
-        let recipients = devices.iter().map(|(_, d)| d).collect();
-        let failures = match encryption
-            .encrypt_and_send_raw_to_device(
-                recipients,
-                ENCRYPTION_KEYS_EVENT,
-                content,
-                CollectStrategy::AllDevices,
-            )
-            .await
-        {
+        let recipients = devices.iter().map(|(_, d)| d.clone()).collect();
+        let sent = mx::send_to_devices(&self.client, recipients, ENCRYPTION_KEYS_EVENT, content);
+        let failures = match sent.await {
             Ok(f) => f,
             Err(e) => {
                 warn!(room = %self.room.room_id(), "sending media key failed: {e}");

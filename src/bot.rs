@@ -4,23 +4,16 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use anyhow::{Result, bail};
-use futures_util::{
-    StreamExt, TryStreamExt,
-    future::{BoxFuture, FutureExt},
-    stream,
-};
+use futures_util::future::{BoxFuture, FutureExt};
 use matrix_sdk::{
     Client, Room, RoomState,
-    config::SyncSettings,
     event_handler::RawEvent,
     ruma::{
         OwnedUserId, UserId,
-        api::client::state::get_state_events,
         events::{
             OriginalStateEvent, StaticEventContent,
-            poll::unstable_response::OriginalSyncUnstablePollResponseEvent,
             room::{
-                member::{MembershipState, StrippedRoomMemberEvent, SyncRoomMemberEvent},
+                member::{MembershipState, StrippedRoomMemberEvent},
                 message::{
                     FileMessageEventContent, MessageType, OriginalSyncRoomMessageEvent, Relation,
                 },
@@ -121,7 +114,7 @@ impl Bot {
 
     async fn load(config: Config) -> Result<(Self, Paths)> {
         let services = Services::from_config(&config.services)?;
-        let (client, paths) = session::connect(&config).await?;
+        let (client, paths) = session::connect(config.matrix.clone()).await?;
         let user_id = client.user_id().expect("logged in").to_owned();
 
         let mut plugins: Vec<Arc<dyn Plugin>> = Vec::new();
@@ -249,8 +242,8 @@ impl Bot {
         info!("initial sync");
         let mut backoff = Backoff::default();
         loop {
-            match client.sync_once(SyncSettings::default()).await {
-                Ok(_) => break,
+            match mx::sync_once(&client).await {
+                Ok(()) => break,
                 Err(e) => backoff.wait(e).await?,
             }
         }
@@ -259,33 +252,30 @@ impl Bot {
         }
 
         let bot = self.clone();
-        client.add_event_handler(
-            move |ev: OriginalSyncRoomMessageEvent, room: Room, raw: RawEvent| {
-                let bot = bot.clone();
-                async move { bot.on_message(ev, room, raw).await }
-            },
-        );
-        let bot = self.clone();
-        client.add_event_handler(
-            move |ev: OriginalSyncUnstablePollResponseEvent, room: Room| {
-                let bot = bot.clone();
-                async move {
-                    if ev.sender != bot.user_id()
-                        && room.state() == RoomState::Joined
-                        && bot.is_allowed(&ev.sender)
-                    {
-                        bot.polls().on_response(&ev, &room).await;
-                    }
-                }
-            },
-        );
-        let bot = self.clone();
-        client.add_event_handler(move |ev: StrippedRoomMemberEvent, room: Room| {
+        mx::on_message(&client, None, move |ev, room, raw| {
             let bot = bot.clone();
-            async move { bot.on_invite(ev, room).await }
+            async move { bot.on_message(ev, room, raw).await }.boxed()
         });
         let bot = self.clone();
-        client.add_event_handler(move |ev: SyncRoomMemberEvent, room: Room| {
+        mx::on_poll_response(&client, None, move |ev, room, _| {
+            let bot = bot.clone();
+            async move {
+                if ev.sender != bot.user_id()
+                    && room.state() == RoomState::Joined
+                    && bot.is_allowed(&ev.sender)
+                {
+                    bot.polls().on_response(&ev, &room).await;
+                }
+            }
+            .boxed()
+        });
+        let bot = self.clone();
+        mx::on_invite_member(&client, None, move |ev, room, _| {
+            let bot = bot.clone();
+            async move { bot.on_invite(ev, room).await }.boxed()
+        });
+        let bot = self.clone();
+        mx::on_member(&client, None, move |ev, room, _| {
             let bot = bot.clone();
             async move {
                 if ev.state_key() == bot.user_id()
@@ -298,6 +288,7 @@ impl Bot {
                     bot.advertise(&room).await;
                 }
             }
+            .boxed()
         });
 
         for room in client.joined_rooms() {
@@ -306,8 +297,8 @@ impl Bot {
         }
         // invites that arrived while the bot was offline
         for room in client.invited_rooms() {
-            match room.invite_details().await {
-                Ok(invite) => self.accept_invite(room, &invite.inviter_id),
+            match mx::inviter(&room).await {
+                Ok(inviter) => self.accept_invite(room, &inviter),
                 Err(e) => warn!(room = %room.room_id(), "reading invite failed: {e}"),
             }
         }
@@ -323,7 +314,7 @@ impl Bot {
         let mut backoff = Backoff::default();
         loop {
             let started = tokio::time::Instant::now();
-            if let Err(e) = client.sync(SyncSettings::default()).await {
+            if let Err(e) = mx::sync(&client).await {
                 // `sync` only returns on failure; a long run before it means
                 // this is a new outage, not the same one going on
                 if started.elapsed() >= HEALTHY_SYNC {
@@ -351,8 +342,8 @@ impl Bot {
         tokio::spawn(async move {
             // the server may not be ready for the join right away
             for attempt in 0..5u32 {
-                match room.join().await {
-                    Ok(_) => {
+                match mx::join(&room).await {
+                    Ok(()) => {
                         info!(room = %room.room_id(), "joined");
                         return;
                     }
@@ -485,13 +476,8 @@ impl Bot {
         let me = self.user_id();
         // Ask the server: the local store can miss our own recent state
         // changes (seen after a quick restart), and then nothing would fix them.
-        let existing: HashMap<String, CommandDescriptionEventContent> = self
-            .client()
-            .send(get_state_events::v3::Request::new(
-                room.room_id().to_owned(),
-            ))
+        let existing: HashMap<String, CommandDescriptionEventContent> = mx::fetch_state(room)
             .await?
-            .room_state
             .into_iter()
             .filter(|raw| {
                 raw.get_field::<String>("type").ok().flatten().as_deref()
@@ -528,19 +514,15 @@ impl Bot {
                     .map(|key| (key.clone(), None)),
             );
 
-        let changed = stream::iter(updates)
-            .then(|(key, content)| async move {
-                match content {
-                    Some(content) => room.send_state_event_for_key(&key, content).await,
-                    None => {
-                        room.send_state_event_for_key(&key, BlankCommandDescriptionEventContent {})
-                            .await
-                    }
-                }
-            })
-            .try_collect::<Vec<_>>()
-            .await?
-            .len();
+        let mut changed = 0;
+        for (key, content) in updates {
+            let content = match content {
+                Some(content) => serde_json::to_value(content)?,
+                None => serde_json::to_value(BlankCommandDescriptionEventContent {})?,
+            };
+            mx::send_state(room, CommandDescriptionEventContent::TYPE, key, content).await?;
+            changed += 1;
+        }
         if changed > 0 {
             info!(room = %room.room_id(), changed, "published command descriptions");
         }

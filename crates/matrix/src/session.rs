@@ -24,6 +24,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
+use futures_util::future::{BoxFuture, FutureExt};
 use matrix_sdk::{
     Client, SessionMeta, SessionTokens,
     authentication::matrix::MatrixSession,
@@ -34,7 +35,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-use crate::config::Config;
+use crate::config::MatrixConfig;
 
 #[derive(Serialize, Deserialize)]
 struct SavedSession {
@@ -62,7 +63,7 @@ impl Paths {
 }
 
 /// Write a file only the bot user can read.
-pub(crate) fn write_secret(path: &Path, contents: &str) -> Result<()> {
+pub fn write_secret(path: &Path, contents: &str) -> Result<()> {
     let tmp = path.with_extension("tmp");
     let mut f = fs::OpenOptions::new()
         .create(true)
@@ -98,9 +99,13 @@ fn load_or_generate_passphrase(paths: &Paths) -> Result<String> {
 }
 
 /// Build a client and log in, restoring the previous session when possible.
-pub async fn connect(config: &Config) -> Result<(Client, Paths)> {
+pub fn connect(config: MatrixConfig) -> BoxFuture<'static, Result<(Client, Paths)>> {
+    async move { log_in(&config).await }.boxed()
+}
+
+async fn log_in(config: &MatrixConfig) -> Result<(Client, Paths)> {
     let paths = Paths {
-        data_dir: config.matrix.data_dir.clone(),
+        data_dir: config.data_dir.clone(),
     };
     fs::create_dir_all(&paths.data_dir)
         .with_context(|| format!("creating {}", paths.data_dir.display()))?;
@@ -121,7 +126,7 @@ pub async fn connect(config: &Config) -> Result<(Client, Paths)> {
     let homeserver = saved
         .as_ref()
         .map(|s| s.homeserver.clone())
-        .unwrap_or_else(|| config.matrix.homeserver.clone());
+        .unwrap_or_else(|| config.homeserver.clone());
     let client = Client::builder()
         .homeserver_url(&homeserver)
         .sqlite_store(paths.store(), Some(&passphrase))
@@ -156,8 +161,8 @@ pub async fn connect(config: &Config) -> Result<(Client, Paths)> {
             )?;
             let response = client
                 .matrix_auth()
-                .login_username(&config.matrix.user, &password)
-                .initial_device_display_name(&config.matrix.device_name)
+                .login_username(&config.user, &password)
+                .initial_device_display_name(&config.device_name)
                 .send()
                 .await
                 .context("logging in")?;
@@ -217,7 +222,11 @@ async fn session_from_token(client: &Client, token: String) -> Result<MatrixSess
 
 /// Make sure cross-signing, key backup and recovery are set up. Run after the
 /// first sync so the client knows the account's state.
-pub async fn ensure_keys(client: &Client, paths: &Paths) -> Result<()> {
+pub fn ensure_keys<'a>(client: &'a Client, paths: &'a Paths) -> BoxFuture<'a, Result<()>> {
+    set_up_keys(client, paths).boxed()
+}
+
+async fn set_up_keys(client: &Client, paths: &Paths) -> Result<()> {
     let encryption = client.encryption();
     encryption.wait_for_e2ee_initialization_tasks().await;
 

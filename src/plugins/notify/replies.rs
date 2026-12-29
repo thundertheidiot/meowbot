@@ -5,19 +5,14 @@
 use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result};
+use futures_util::FutureExt;
 use matrix_sdk::{
     Client, Room, RoomState,
     ruma::{
         OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
         events::{
-            poll::{
-                unstable_end::UnstablePollEndEventContent,
-                unstable_response::OriginalSyncUnstablePollResponseEvent,
-            },
-            room::message::{
-                MessageType, OriginalSyncRoomMessageEvent, Relation,
-                sanitize::remove_plain_reply_fallback,
-            },
+            poll::unstable_end::UnstablePollEndEventContent,
+            room::message::{MessageType, Relation, sanitize::remove_plain_reply_fallback},
         },
     },
 };
@@ -146,7 +141,7 @@ pub(super) async fn end_poll(room: &Room, event: OwnedEventId, text: &str) {
 impl Replies {
     pub fn listen(self: &Arc<Self>, client: &Client, room: &RoomId) {
         let replies = self.clone();
-        client.add_room_event_handler(room, move |ev: OriginalSyncRoomMessageEvent, room: Room| {
+        crate::mx::on_message(client, Some(room), move |ev, room, _| {
             let replies = replies.clone();
             async move {
                 let MessageType::Text(text) = &ev.content.msgtype else {
@@ -167,25 +162,24 @@ impl Replies {
                         .await;
                 }
             }
+            .boxed()
         });
         let replies = self.clone();
-        client.add_room_event_handler(
-            room,
-            move |ev: OriginalSyncUnstablePollResponseEvent, room: Room| {
-                let replies = replies.clone();
-                async move {
-                    replies
-                        .receive(
-                            &room,
-                            &ev.sender,
-                            ev.content.relates_to.event_id,
-                            ev.event_id,
-                            Answer::Vote(&ev.content.poll_response.answers),
-                        )
-                        .await;
-                }
-            },
-        );
+        crate::mx::on_poll_response(client, Some(room), move |ev, room, _| {
+            let replies = replies.clone();
+            async move {
+                replies
+                    .receive(
+                        &room,
+                        &ev.sender,
+                        ev.content.relates_to.event_id,
+                        ev.event_id,
+                        Answer::Vote(&ev.content.poll_response.answers),
+                    )
+                    .await;
+            }
+            .boxed()
+        });
     }
 
     async fn receive(
