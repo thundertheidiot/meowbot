@@ -145,3 +145,20 @@ random_count = 10           # default for !random
 # red = false               # redundant audio; never used in encrypted rooms
 # ffmpeg = "ffmpeg"
 admin_only = false
+
+# Messages from coding agents, see README.md for subscribing. Serves MCP at
+# http://<listen>/mcp; one bearer token per harness per machine. The token is
+# sent in the clear, so only listen on a VPN or loopback address
+# Optional: link the session name when the web client supports deep links.
+# Use a browser-reachable URL, not the MCP endpoint. {id} is the Albedo session ID.
+# [plugins.notify]
+# listen = "127.0.0.1:8420"                  # use the server's VPN address
+# room = "!roomid:meowcloud.net"             # invite the bot to it first
+# mention = ["@thunder:meowcloud.net"]       # pinged by every message
+# reply_user = "@thunder:meowcloud.net"      # optional, only this MXID can answer
+#
+# [plugins.notify.sources.desktop-albedo]
+# machine = "desktop"
+# harness = "albedo"
+# # session_url = "https://albedo.example.net/#session={id}"
+# token_file = "/run/secrets/notify_desktop_albedo"   # `openssl rand -hex 32`

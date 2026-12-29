@@ -10,6 +10,7 @@ pub mod help;
 pub mod metube;
 #[cfg(feature = "music")]
 pub mod music;
+pub mod notify;
 pub mod prowlarr;
 pub mod qbittorrent;
 pub mod radarr;
@@ -21,6 +22,7 @@ pub const PLUGINS: &[(&str, Loader)] = &[
     ("metube", metube::load),
     #[cfg(feature = "music")]
     ("music", music::load),
+    ("notify", notify::load),
     ("prowlarr", prowlarr::load),
     ("qbittorrent", qbittorrent::load),
     ("radarr", radarr::load),

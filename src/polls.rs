@@ -79,6 +79,46 @@ pub struct Polls {
     open: Arc<Mutex<VecDeque<Open>>>,
 }
 
+/// Post an MSC3381 poll without installing an in-memory waiter. The notify
+/// plugin tracks its polls alongside text replies across restarts.
+pub(crate) async fn send_poll(
+    room: &Room,
+    question: &str,
+    answers: &[Answer],
+) -> Result<OwnedEventId> {
+    if answers.len() > MAX_ANSWERS {
+        bail!("a poll can have at most {MAX_ANSWERS} answers");
+    }
+    let fallback = std::iter::once(question.to_owned())
+        .chain(
+            answers
+                .iter()
+                .enumerate()
+                .map(|(i, a)| format!("{}. {}", i + 1, a.text)),
+        )
+        .collect::<Vec<_>>()
+        .join("\n");
+    let block = UnstablePollStartContentBlock::new(
+        question,
+        UnstablePollAnswers::try_from(
+            answers
+                .iter()
+                .map(|a| UnstablePollAnswer::new(&a.id, &a.text))
+                .collect::<Vec<_>>(),
+        )
+        .context("building the poll")?,
+    );
+    let event = room
+        .send(NewUnstablePollStartEventContent::plain_text(
+            fallback, block,
+        ))
+        .await?
+        .response
+        .event_id;
+
+    Ok(event)
+}
+
 impl Polls {
     /// Post a poll in `room`. With `voter`, only that user can close it.
     pub async fn ask(
@@ -88,36 +128,7 @@ impl Polls {
         answers: Vec<Answer>,
         voter: Option<OwnedUserId>,
     ) -> Result<Poll> {
-        if answers.len() > MAX_ANSWERS {
-            bail!("a poll can have at most {MAX_ANSWERS} answers");
-        }
-        let fallback = std::iter::once(question.to_owned())
-            .chain(
-                answers
-                    .iter()
-                    .enumerate()
-                    .map(|(i, a)| format!("{}. {}", i + 1, a.text)),
-            )
-            .collect::<Vec<_>>()
-            .join("\n");
-        let block = UnstablePollStartContentBlock::new(
-            question,
-            UnstablePollAnswers::try_from(
-                answers
-                    .iter()
-                    .map(|a| UnstablePollAnswer::new(&a.id, &a.text))
-                    .collect::<Vec<_>>(),
-            )
-            .context("building the poll")?,
-        );
-        let event = room
-            .send(NewUnstablePollStartEventContent::plain_text(
-                fallback, block,
-            ))
-            .await?
-            .response
-            .event_id;
-
+        let event = send_poll(room, question, &answers).await?;
         let (tx, rx) = oneshot::channel();
         self.insert(Open {
             room: room.room_id().to_owned(),

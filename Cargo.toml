@@ -14,6 +14,7 @@ music = ["dep:livekit", "dep:strsim", "matrix-sdk/experimental-send-custom-to-de
 anyhow = "1"
 async-trait = "0.1"
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 futures-util = "0.3"
 # only for AttachmentDecryptor, which matrix-sdk doesn't re-export; same
 # version as matrix-sdk's own, so nothing new gets built
@@ -35,6 +36,9 @@ toml = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
+rmcp = { version = "3.17", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
+axum = "0.8"
+schemars = "1"
 
 # Locally patched livekit: stereo, full-band Opus publishing (see
 # vendor/livekit/src/lib.rs `music_patch` and vendor/livekit-stereo.patch).
