@@ -1,6 +1,6 @@
 //! Durable routing for a single Matrix room and user. A question has two
-//! Matrix event IDs, but only one answer can consume its route. Ordinary
-//! notifications keep accepting replies. Subscriptions read, never dequeue.
+//! Matrix event IDs, and its first answer ends the poll. Written replies keep
+//! arriving after that, as for notifications. Subscriptions read, never dequeue.
 
 use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 
@@ -38,6 +38,9 @@ pub(super) struct Route {
     pub poll: Option<OwnedEventId>,
     pub options: Vec<String>,
     pub allow_text: bool,
+    /// The poll has ended, so it takes no more votes.
+    #[serde(default)]
+    pub answered: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -117,6 +120,23 @@ enum Answer<'a> {
     Vote(&'a [String]),
 }
 
+/// The messages a message may be answering, best guess first.
+fn parents<C>(relation: Option<Relation<C>>) -> Vec<OwnedEventId> {
+    match relation {
+        Some(Relation::Reply(reply)) => vec![reply.in_reply_to.event_id],
+        // Clients mark a message just typed into a thread as falling back: its
+        // reply is only there for clients without threads, so use the root.
+        Some(Relation::Thread(t)) => t
+            .in_reply_to
+            .filter(|_| !t.is_falling_back)
+            .map(|r| r.event_id)
+            .into_iter()
+            .chain([t.event_id])
+            .collect(),
+        _ => vec![],
+    }
+}
+
 pub(super) async fn end_poll(room: &Room, event: OwnedEventId, text: &str) {
     if let Err(e) = room
         .send(UnstablePollEndEventContent::new(text, event))
@@ -135,18 +155,20 @@ impl Replies {
                 let MessageType::Text(text) = &ev.content.msgtype else {
                     return;
                 };
-                let parent = match ev.content.relates_to {
-                    Some(Relation::Reply(reply)) => reply.in_reply_to.event_id,
-                    Some(Relation::Thread(t)) if !t.is_falling_back => match t.in_reply_to {
-                        Some(reply) => reply.event_id,
-                        None => return,
-                    },
-                    _ => return,
-                };
                 let body = remove_plain_reply_fallback(&text.body).trim();
-                replies
-                    .receive(&room, &ev.sender, parent, ev.event_id, Answer::Text(body))
-                    .await;
+                // An event is recorded once, so the first parent that this
+                // plugin sent wins.
+                for parent in parents(ev.content.relates_to) {
+                    replies
+                        .receive(
+                            &room,
+                            &ev.sender,
+                            parent,
+                            ev.event_id.clone(),
+                            Answer::Text(body),
+                        )
+                        .await;
+                }
             }
         });
         let replies = self.clone();
@@ -218,7 +240,7 @@ impl Replies {
             {
                 (text, None)
             }
-            Answer::Vote([option]) if route.poll.as_ref() == Some(&parent) => {
+            Answer::Vote([option]) if !route.answered && route.poll.as_ref() == Some(&parent) => {
                 let Some(index) = (0..route.options.len()).find(|i| (i + 1).to_string() == *option)
                 else {
                     return Ok(None);
@@ -235,10 +257,8 @@ impl Replies {
             data: json!({"message_id": route.message, "poll_id": route.poll, "sender": sender, "text": text, "choice": choice}),
         };
         let mut next = state.clone();
-        let poll = route.poll.clone();
-        if poll.is_some() {
-            next.routes.remove(i);
-        }
+        let poll = route.poll.clone().filter(|_| !route.answered);
+        next.routes[i].answered = poll.is_some() || route.answered;
         next.tip += 1;
         next.events.push_back((route.target.clone(), delivery));
         if next.events.len() > HISTORY {
@@ -307,7 +327,10 @@ impl Replies {
         let mut next = state.clone();
         next.routes.push_back(route);
         let expired = if next.routes.len() > HISTORY {
-            next.routes.pop_front().and_then(|route| route.poll)
+            next.routes
+                .pop_front()
+                .filter(|route| !route.answered)
+                .and_then(|route| route.poll)
         } else {
             None
         };
@@ -319,7 +342,9 @@ impl Replies {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use matrix_sdk::ruma::{event_id, room_id, user_id};
+    use matrix_sdk::ruma::{
+        event_id, events::room::message::RoomMessageEventContent, room_id, user_id,
+    };
 
     fn open(path: &std::path::Path) -> Replies {
         Replies::open(
@@ -344,6 +369,7 @@ mod tests {
             poll: None,
             allow_text: true,
             options: vec![],
+            answered: false,
         }
     }
 
@@ -447,7 +473,9 @@ mod tests {
             Some(poll)
         );
         let next_poll = event_id!("$second").to_owned();
+        let next_message = event_id!("$second-message").to_owned();
         r.track(Route {
+            message: next_message.clone(),
             poll: Some(next_poll.clone()),
             options: vec!["yes".into(), "no".into()],
             ..route()
@@ -457,7 +485,7 @@ mod tests {
         assert_eq!(
             r.record(
                 &r.user,
-                route().message,
+                next_message,
                 event_id!("$t").into(),
                 Answer::Text("other")
             )
@@ -482,5 +510,82 @@ mod tests {
         assert_eq!(events[0].data["text"], "no");
         assert_eq!(events[1].data["text"], "other");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn written_replies_still_arrive_after_a_question_is_answered() {
+        let path = path();
+        let r = open(&path);
+        let target = route().target;
+        let start = r.poll(&target, None, 50).await.unwrap().cursor;
+        let poll = event_id!("$poll").to_owned();
+        r.track(Route {
+            poll: Some(poll.clone()),
+            options: vec!["yes".into(), "no".into()],
+            ..route()
+        })
+        .await
+        .unwrap();
+        let vote = ["1".into()];
+        let answered = r
+            .record(
+                &r.user,
+                poll.clone(),
+                event_id!("$v").into(),
+                Answer::Vote(&vote),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answered, Some(poll.clone()));
+        drop(r);
+        let r = open(&path);
+        // both of the question's messages take replies, but the poll ended once
+        for (id, parent, answer) in [
+            ("$a", route().message, Answer::Text("to the message")),
+            ("$b", poll.clone(), Answer::Text("to the poll")),
+            ("$late", poll.clone(), Answer::Vote(&vote)),
+        ] {
+            let ended = r
+                .record(&r.user, parent, id.try_into().unwrap(), answer)
+                .await
+                .unwrap();
+            assert_eq!(ended, None);
+        }
+        let events = r.poll(&target, Some(&start), 50).await.unwrap().items;
+        let texts: Vec<_> = events.iter().map(|e| &e.data["text"]).collect();
+        assert_eq!(texts, ["yes", "to the message", "to the poll"]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn finds_what_a_message_replies_to() {
+        let answers = |relates_to: Value| {
+            let content: RoomMessageEventContent = serde_json::from_value(json!({
+                "msgtype": "m.text", "body": "hi", "m.relates_to": relates_to,
+            }))
+            .unwrap();
+            parents(content.relates_to)
+        };
+        assert_eq!(
+            answers(json!({ "m.in_reply_to": { "event_id": "$ping" } })),
+            ["$ping"]
+        );
+        // written in a thread: the reply is only a fallback for old clients
+        assert_eq!(
+            answers(json!({
+                "rel_type": "m.thread", "event_id": "$ping", "is_falling_back": true,
+                "m.in_reply_to": { "event_id": "$latest" },
+            })),
+            ["$ping"]
+        );
+        // a real reply inside a thread
+        assert_eq!(
+            answers(json!({
+                "rel_type": "m.thread", "event_id": "$root", "is_falling_back": false,
+                "m.in_reply_to": { "event_id": "$ping" },
+            })),
+            ["$ping", "$root"]
+        );
+        assert!(answers(json!({ "rel_type": "m.reference", "event_id": "$ping" })).is_empty());
     }
 }

@@ -276,7 +276,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Ask one question as a Matrix poll. Subscribe to the reply event BEFORE asking, then yield: the first vote or allowed written reply wakes this session. Returns the message and poll IDs, not the answer."
+        description = "Ask one question as a Matrix poll. Subscribe to the reply event BEFORE asking, then yield: the first vote or allowed written reply closes the poll and wakes this session. Written replies sent after that arrive too. Returns the message and poll IDs, not the answer."
     )]
     async fn ask(
         &self,
@@ -372,6 +372,7 @@ impl Server {
             poll: poll.clone(),
             options: options.to_vec(),
             allow_text,
+            answered: false,
         };
         let tracked = replies.track(route).await;
         drop(publishing);

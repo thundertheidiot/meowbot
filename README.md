@@ -45,10 +45,12 @@ This doesn't mirror Albedo's built-in `ask()` or grant tool permissions.
 A useful standing instruction is: *When I'm away, subscribe to meow's reply
 event before sending, use meow/ask for decisions and meow/notify for updates.*
 
-- Use Matrix **Reply** on a notification. Ordinary room messages are ignored.
+- Use Matrix **Reply** on a notification, or write in a thread on it. Ordinary
+  room messages are ignored.
   You can reply more than once. Written replies are limited to 12,000 bytes.
 - `ask` posts a ping and a single-choice poll (2–20 distinct options). The
-  first valid vote or written reply to either event closes it. Pass
+  first valid vote or written reply to either event closes it; written replies
+  after that still arrive. Pass
   `allow_text=False` for votes only. The `reply` event includes `message_id`,
   `poll_id`, `sender`, `text`, and `choice` (one-based, null for text).
 - The bot keeps the last 256 replies and up to 256 active routes in
