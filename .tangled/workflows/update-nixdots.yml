@@ -1,0 +1,20 @@
+when:
+  - event: push
+    branch: main
+  - event: manual
+
+engine: microvm
+image: nixos
+
+steps:
+  - name: trigger nixdots update
+    command: |
+      cd /
+      export TANGLED_INTERACTIVE=never
+      TANGLED_PASSWORD="$TANGLED_APP_PASSWORD" tangled auth login thunder.meowcloud.net
+      tangled pipeline trigger \
+        --repo thunder.meowcloud.net/nixdots \
+        --revision main \
+        --workflow update-inputs.yml \
+        --input inputs=meowbot \
+        --input packages=nixosConfigurations.server2.config.services.meowbot.package
