@@ -147,7 +147,8 @@ random_count = 10           # default for !random
 admin_only = false
 
 # Messages from coding agents, see README.md for subscribing. Serves MCP at
-# http://<listen>/mcp; one bearer token per harness per machine. The token is
+# http://<listen>/mcp; one bearer token per harness per machine. Scripts can POST
+# a markdown message to http://<listen>/notify instead. The token is
 # sent in the clear, so only listen on a VPN or loopback address
 # Optional: link the session name when the web client supports deep links.
 # Use a browser-reachable URL, not the MCP endpoint. {id} is the Albedo session ID.

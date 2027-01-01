@@ -4,6 +4,9 @@
 //! token. Each token is one configured source (a harness on a machine), so a
 //! message's origin comes from the token, not from what the model says. albedo
 //! also names the calling session in `_meta["sh.albedo/session"]`.
+//!
+//! Scripts can skip MCP and `POST` a markdown message to `/notify` with the
+//! same kind of token.
 
 mod events;
 mod replies;
@@ -14,14 +17,15 @@ use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf, sync::Arc, time
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
 use axum::{
-    Router,
+    Extension, Router,
     extract::{Request, State},
     http::{StatusCode, header::AUTHORIZATION},
     middleware::{self, Next},
     response::{IntoResponse, Response},
+    routing::post,
 };
 use matrix_sdk::{
-    RoomState,
+    Room, RoomState,
     ruma::{
         OwnedRoomId, OwnedUserId,
         events::{Mentions, room::message::RoomMessageEventContent},
@@ -45,6 +49,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     bot::Bot,
+    erased::Erased,
     markdown::{escape, link_url},
     plugin::{Plugin, Setup},
     polls::{Answer, MAX_ANSWERS, send_poll},
@@ -217,6 +222,17 @@ fn render(source: &Source, session: Option<&Session>, message: &str) -> String {
     format!("{head}\n\n{message}")
 }
 
+fn validate_message(message: &str) -> Result<&str, String> {
+    let message = message.trim();
+    if message.is_empty() {
+        return Err("the message is empty".into());
+    }
+    if message.len() > MAX_MESSAGE {
+        return Err(format!("the message is over {MAX_MESSAGE} bytes"));
+    }
+    Ok(message)
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct NotifyArgs {
     /// The message, in markdown. Say what happened and, if you need the
@@ -294,19 +310,32 @@ impl Server {
 }
 
 impl Server {
+    fn room(&self) -> Result<Erased<Room>, String> {
+        self.bot
+            .client()
+            .get_room(&self.room)
+            .filter(|room| room.state() == RoomState::Joined)
+            .map(Erased::new)
+            .ok_or_else(|| "the bot is not in the configured room".into())
+    }
+
+    fn content(
+        &self,
+        source: &Source,
+        session: Option<&Session>,
+        body: &str,
+    ) -> RoomMessageEventContent {
+        RoomMessageEventContent::text_markdown(render(source, session, body))
+            .add_mentions(Mentions::with_user_ids(self.mention.clone()))
+    }
+
     async fn send(
         &self,
         context: &RequestContext<RoleServer>,
         message: &str,
         question: Option<(&[String], bool)>,
     ) -> Result<String, String> {
-        let message = message.trim();
-        if message.is_empty() {
-            return Err("the message is empty".into());
-        }
-        if message.len() > MAX_MESSAGE {
-            return Err(format!("the message is over {MAX_MESSAGE} bytes"));
-        }
+        let message = validate_message(message)?;
         let (source, session) = origin(context)?;
         let tracking = self
             .replies
@@ -315,13 +344,7 @@ impl Server {
         if question.is_some() && tracking.is_none() {
             return Err("ask requires reply_user and Albedo session metadata".into());
         }
-        let room = self
-            .bot
-            .client()
-            .get_room(&self.room)
-            .filter(|room| room.state() == RoomState::Joined)
-            .map(crate::erased::Erased::new)
-            .ok_or("the bot is not in the configured room")?;
+        let room = self.room()?;
         let prompt;
         let body = if let Some((_, allow_text)) = question {
             let hint = if allow_text {
@@ -334,9 +357,7 @@ impl Server {
         } else {
             message
         };
-        let content =
-            RoomMessageEventContent::text_markdown(render(source, session.as_ref(), body))
-                .add_mentions(Mentions::with_user_ids(self.mention.clone()));
+        let content = self.content(source, session.as_ref(), body);
         let publishing = match &self.replies {
             Some(replies) => Some(replies.publishing.lock().await),
             None => None,
@@ -410,6 +431,21 @@ impl ServerHandler for Server {
     }
 }
 
+async fn notify_plain(
+    State(server): State<Server>,
+    Extension(source): Extension<Source>,
+    body: String,
+) -> Result<&'static str, (StatusCode, String)> {
+    let message = validate_message(&body).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let room = server
+        .room()
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+    crate::mx::send(&room, server.content(&source, None, message))
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("sending failed: {e}")))?;
+    Ok("sent")
+}
+
 async fn authorize(State(tokens): State<Tokens>, mut request: Request, next: Next) -> Response {
     let source = request
         .headers()
@@ -427,6 +463,9 @@ async fn authorize(State(tokens): State<Tokens>, mut request: Request, next: Nex
 }
 
 fn router(server: Server, tokens: Tokens) -> Router {
+    let plain = Router::new()
+        .route("/notify", post(notify_plain))
+        .with_state(server.clone());
     // Host checking guards unauthenticated local servers against DNS
     // rebinding; here every request needs a token, and the bot is reached
     // under whatever name the VPN gives it.
@@ -437,6 +476,7 @@ fn router(server: Server, tokens: Tokens) -> Router {
     );
     Router::new()
         .nest_service("/mcp", service)
+        .merge(plain)
         .layer(middleware::from_fn_with_state(tokens, authorize))
 }
 
